@@ -6,17 +6,15 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align, Align2, Color32, ColorImage, CornerRadius, FontId, Frame, Layout, Margin,
-    Panel, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions, Vec2,
+    Panel, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions, Theme, Vec2,
 };
 
 use crate::media::decoder::{DecoderEvent, VideoEngine};
 use crate::media::exporter::{ExportEvent, ExportJob};
 use crate::media::{VideoMeta, init_ffmpeg};
 use crate::state::{
-    ACCENT, ACCENT_HOVER, AMBER, AMBER_SOFT_TEXT, BG_APP, BG_ELEVATED, BG_INPUT, BG_PANEL, BORDER,
-    BORDER_SUBTLE, CLIP_COLORS, Clip, ClipRange, ERROR_RED, ExportSettings, PreviewMode,
-    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, find_clip_at_time, fmt_time, map_gif_time_to_source,
-    total_clip_duration, with_alpha,
+    CLIP_COLORS, Clip, ClipRange, ExportSettings, PreviewMode, find_clip_at_time, fmt_time,
+    map_gif_time_to_source, total_clip_duration, with_alpha,
 };
 
 const THUMB_SLOTS: usize = 24;
@@ -51,6 +49,7 @@ pub struct StitcherApp {
     pending_in: Option<f64>,
 
     settings: ExportSettings,
+    last_export_dir: Option<PathBuf>,
 
     // Manual add range form state
     add_start_text: String,
@@ -77,9 +76,33 @@ pub struct StitcherApp {
     fatal_error: Option<String>,
 }
 
+fn export_dir_config_path() -> Option<PathBuf> {
+    let base = std::env::var_os("APPDATA")
+        .or_else(|| std::env::var_os("LOCALAPPDATA"))
+        .or_else(|| std::env::var_os("HOME"))?;
+    Some(PathBuf::from(base).join("video-gif-stitcher").join("last_export_dir.txt"))
+}
+
+fn load_last_export_dir() -> Option<PathBuf> {
+    let path = export_dir_config_path()?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    let p = PathBuf::from(raw.trim());
+    if p.is_dir() { Some(p) } else { None }
+}
+
+fn save_last_export_dir(dir: &std::path::Path) {
+    if let Some(cfg) = export_dir_config_path() {
+        if let Some(parent) = cfg.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(cfg, dir.to_string_lossy().as_bytes());
+    }
+}
+
 impl StitcherApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        apply_dark_theme(&cc.egui_ctx);
+        // Use stock built-in egui visuals (default Dark; toggleable to Light in top bar).
+        cc.egui_ctx.set_theme(Theme::Dark);
         let fatal_error = init_ffmpeg().err();
         let engine = VideoEngine::new(cc.egui_ctx.clone());
         let thumbnails = (0..THUMB_SLOTS).map(|_| None).collect();
@@ -99,6 +122,7 @@ impl StitcherApp {
             selected_clip_id: None,
             pending_in: None,
             settings: ExportSettings::default(),
+            last_export_dir: load_last_export_dir(),
             add_start_text: String::new(),
             add_end_text: String::new(),
             form_msg: String::new(),
@@ -358,14 +382,27 @@ impl StitcherApp {
             .set_title("Save Stitched GIF")
             .add_filter("GIF Image", &["gif"])
             .set_file_name(&default_name);
-        if let Some(parent) = meta.path.parent() {
-            dialog = dialog.set_directory(parent);
+
+        // Remember the user's last export folder across exports and app restarts.
+        if let Some(dir) = self
+            .last_export_dir
+            .as_deref()
+            .filter(|d| d.is_dir())
+            .or_else(|| meta.path.parent())
+        {
+            dialog = dialog.set_directory(dir);
         }
+
         let Some(out_path) = dialog.save_file() else {
             return;
         };
 
-        // Pause playback during export so CPU focuses 100% on encoding.
+        if let Some(parent) = out_path.parent() {
+            let parent_buf = parent.to_path_buf();
+            self.last_export_dir = Some(parent_buf.clone());
+            save_last_export_dir(&parent_buf);
+        }
+
         if self.playing {
             self.playing = false;
             self.engine.pause();
@@ -515,7 +552,6 @@ impl StitcherApp {
     }
 
     fn handle_shortcuts_and_drops(&mut self, ctx: &egui::Context) {
-        // Explorer drag-and-drop
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -527,7 +563,6 @@ impl StitcherApp {
             self.load_video(path);
         }
 
-        // Ignore shortcuts while typing in text inputs.
         if ctx.egui_wants_keyboard_input() || self.export_modal.is_some() {
             return;
         }
@@ -577,133 +612,54 @@ impl StitcherApp {
 
     fn render_topbar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let total_gif = total_clip_duration(&self.clips);
-        Panel::top("topbar")
-            .exact_size(56.0)
-            .show_separator_line(false)
-            .frame(
-                Frame::new()
-                    .fill(BG_PANEL)
-                    .stroke(Stroke::new(1.0, BORDER))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::symmetric(14, 0))
-                    .outer_margin(Margin {
-                        left: 10,
-                        right: 10,
-                        top: 10,
-                        bottom: 5,
-                    }),
-            )
-            .show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    // Brand logo tile
-                    let (logo_rect, _) =
-                        ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
-                    ui.painter()
-                        .rect_filled(logo_rect, CornerRadius::same(8), ACCENT);
-                    let stroke = Stroke::new(2.0, BG_APP);
-                    let c = logo_rect.center();
-                    ui.painter().rect_stroke(
-                        Rect::from_center_size(c + Vec2::new(-6.0, 0.0), Vec2::new(7.0, 12.0)),
-                        CornerRadius::same(2),
-                        stroke,
-                        egui::StrokeKind::Inside,
-                    );
-                    ui.painter().rect_stroke(
-                        Rect::from_center_size(c + Vec2::new(6.0, 0.0), Vec2::new(7.0, 12.0)),
-                        CornerRadius::same(2),
-                        stroke,
-                        egui::StrokeKind::Inside,
-                    );
-                    ui.painter()
-                        .line_segment([c + Vec2::new(-2.5, 0.0), c + Vec2::new(2.5, 0.0)], stroke);
+        Panel::top("topbar").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong("video-gif-stitcher");
 
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("video-gif-stitcher")
-                            .size(14.5)
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
-                    Frame::new()
-                        .fill(with_alpha(AMBER, 28))
-                        .stroke(Stroke::new(1.0, with_alpha(AMBER, 85)))
-                        .corner_radius(CornerRadius::same(255))
-                        .inner_margin(Margin::symmetric(8, 2))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new("NATIVE · FFMPEG 8.1")
-                                    .size(9.5)
-                                    .strong()
-                                    .color(AMBER),
-                            );
-                        });
+                if let Some(meta) = self.meta.as_ref() {
+                    ui.separator();
+                    ui.label(&meta.file_name);
+                    ui.weak(meta.display_meta());
+                }
 
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let export_enabled = self.meta.is_some()
-                            && !self.clips.is_empty()
-                            && self.export_job.is_none();
-                        let export_btn = egui::Button::new(
-                            RichText::new(format!("Export GIF ({total_gif:.1}s)"))
-                                .color(Color32::WHITE)
-                                .strong()
-                                .size(12.5),
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let export_enabled = self.meta.is_some()
+                        && !self.clips.is_empty()
+                        && self.export_job.is_none();
+                    if ui
+                        .add_enabled(
+                            export_enabled,
+                            egui::Button::new(format!("Export GIF ({total_gif:.1}s)")),
                         )
-                        .fill(if export_enabled {
-                            ACCENT
-                        } else {
-                            with_alpha(ACCENT, 100)
-                        })
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(6))
-                        .min_size(Vec2::new(140.0, 32.0));
-                        if ui.add_enabled(export_enabled, export_btn).clicked() {
-                            self.start_export(ctx);
-                        }
+                        .clicked()
+                    {
+                        self.start_export(ctx);
+                    }
 
-                        let select_btn = egui::Button::new(
-                            RichText::new("Select Video").color(TEXT_PRIMARY).size(12.5),
-                        )
-                        .fill(BG_ELEVATED)
-                        .stroke(Stroke::new(1.0, BORDER))
-                        .corner_radius(CornerRadius::same(6))
-                        .min_size(Vec2::new(108.0, 32.0));
-                        if ui.add(select_btn).clicked() {
-                            self.open_video_dialog();
-                        }
+                    if ui.button("Select Video").clicked() {
+                        self.open_video_dialog();
+                    }
 
-                        // File pill in remaining middle space
-                        if let Some(meta) = self.meta.as_ref() {
-                            ui.add_space(12.0);
-                            Frame::new()
-                                .fill(BG_INPUT)
-                                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                                .corner_radius(CornerRadius::same(255))
-                                .inner_margin(Margin::symmetric(12, 5))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(&meta.file_name)
-                                                .size(12.0)
-                                                .strong()
-                                                .color(TEXT_PRIMARY),
-                                        );
-                                        ui.label(
-                                            RichText::new(meta.display_meta())
-                                                .monospace()
-                                                .size(11.0)
-                                                .color(TEXT_MUTED),
-                                        );
-                                    });
-                                });
-                        }
-                    });
+                    ui.separator();
+
+                    let is_dark = ctx.theme() == Theme::Dark;
+                    let toggle_label = if is_dark { "Light" } else { "Dark" };
+                    if ui
+                        .button(toggle_label)
+                        .on_hover_text("Toggle Dark / Light theme")
+                        .clicked()
+                    {
+                        ctx.set_theme(if is_dark { Theme::Light } else { Theme::Dark });
+                    }
                 });
             });
+        });
     }
 
     fn render_stage(&mut self, ui: &mut egui::Ui) {
         let total_gif = total_clip_duration(&self.clips);
         let duration = self.meta.as_ref().map(|m| m.duration).unwrap_or(0.0);
+        let visuals = ui.visuals().clone();
 
         let active_match = if self.mode == PreviewMode::Gif {
             map_gif_time_to_source(&self.clips, self.gif_time).map(|(i, c, _)| (i, c.clone()))
@@ -711,375 +667,257 @@ impl StitcherApp {
             find_clip_at_time(&self.clips, self.current_time).map(|(i, c)| (i, c.clone()))
         };
 
-        Frame::new()
-            .fill(BG_PANEL)
-            .stroke(Stroke::new(1.0, BORDER))
-            .corner_radius(CornerRadius::same(10))
-            .show(ui, |ui| {
-                // Stage header
-                Frame::new()
-                    .inner_margin(Margin::symmetric(14, 8))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            // Mode switch
-                            Frame::new()
-                                .fill(BG_INPUT)
-                                .stroke(Stroke::new(1.0, BORDER))
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::same(2))
-                                .show(ui, |ui| {
-                                    ui.spacing_mut().item_spacing.x = 2.0;
-                                    for (m, label) in [
-                                        (PreviewMode::Source, "Source Video"),
-                                        (PreviewMode::Gif, "Stitched GIF Preview"),
-                                    ] {
-                                        let active = self.mode == m;
-                                        let btn = egui::Button::new(
-                                            RichText::new(label)
-                                                .size(11.5)
-                                                .color(if active {
-                                                    TEXT_PRIMARY
-                                                } else {
-                                                    TEXT_SECONDARY
-                                                }),
-                                        )
-                                        .fill(if active {
-                                            BG_ELEVATED
-                                        } else {
-                                            Color32::TRANSPARENT
-                                        })
-                                        .stroke(Stroke::NONE)
-                                        .corner_radius(CornerRadius::same(4));
-                                        if ui.add(btn).clicked() {
-                                            self.set_mode(m);
-                                        }
-                                    }
-                                });
+        // Stage header
+        ui.horizontal(|ui| {
+            let mut mode = self.mode;
+            if ui
+                .selectable_label(mode == PreviewMode::Source, "Source Video")
+                .clicked()
+            {
+                mode = PreviewMode::Source;
+            }
+            if ui
+                .selectable_label(mode == PreviewMode::Gif, "Stitched GIF Preview")
+                .clicked()
+            {
+                mode = PreviewMode::Gif;
+            }
+            if mode != self.mode {
+                self.set_mode(mode);
+            }
 
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let (dot_col, bg_col, border_col, text) =
-                                    if let Some((idx, ref clip)) = active_match {
-                                        (
-                                            clip.color,
-                                            with_alpha(clip.color, 36),
-                                            with_alpha(clip.color, 140),
-                                            format!(
-                                                "Inside Clip {} · {} – {}",
-                                                idx + 1,
-                                                fmt_time(clip.start),
-                                                fmt_time(clip.end)
-                                            ),
-                                        )
-                                    } else {
-                                        (
-                                            TEXT_MUTED,
-                                            BG_INPUT,
-                                            BORDER_SUBTLE,
-                                            if self.mode == PreviewMode::Gif {
-                                                "No clips marked".into()
-                                            } else {
-                                                "Outside marked clips".into()
-                                            },
-                                        )
-                                    };
-                                Frame::new()
-                                    .fill(bg_col)
-                                    .stroke(Stroke::new(1.0, border_col))
-                                    .corner_radius(CornerRadius::same(255))
-                                    .inner_margin(Margin::symmetric(10, 3))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            let (r, _) = ui.allocate_exact_size(
-                                                Vec2::splat(7.0),
-                                                Sense::hover(),
-                                            );
-                                            ui.painter().circle_filled(r.center(), 3.5, dot_col);
-                                            ui.label(
-                                                RichText::new(text)
-                                                    .size(11.5)
-                                                    .color(TEXT_PRIMARY),
-                                            );
-                                        });
-                                    });
-                            });
-                        });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if let Some((idx, ref clip)) = active_match {
+                    ui.label(format!(
+                        "Inside Clip {} · {} – {}",
+                        idx + 1,
+                        fmt_time(clip.start),
+                        fmt_time(clip.end)
+                    ));
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 4.0, clip.color);
+                } else {
+                    ui.weak(if self.mode == PreviewMode::Gif {
+                        "No clips marked"
+                    } else {
+                        "Outside marked clips"
                     });
+                }
+            });
+        });
+        ui.separator();
 
-                // Subtle header separator
-                let sep_rect = ui.available_rect_before_wrap();
-                ui.painter().line_segment(
-                    [sep_rect.left_top(), sep_rect.right_top()],
-                    Stroke::new(1.0, BORDER_SUBTLE),
+        // Preview area (reserves space at bottom for transport bar)
+        let avail = ui.available_size();
+        let preview_h = (avail.y - 40.0).max(160.0);
+        let (area_rect, area_resp) =
+            ui.allocate_exact_size(Vec2::new(avail.x, preview_h), Sense::click());
+        ui.painter()
+            .rect_filled(area_rect, CornerRadius::same(4), visuals.extreme_bg_color);
+
+        let aspect = if let Some(meta) = self.meta.as_ref() {
+            if meta.width > 0 && meta.height > 0 {
+                meta.width as f32 / meta.height as f32
+            } else {
+                16.0 / 9.0
+            }
+        } else {
+            16.0 / 9.0
+        };
+
+        let pad = Vec2::new(16.0, 12.0);
+        let max_box = (area_rect.size() - pad * 2.0).max(Vec2::splat(64.0));
+        let frame_size = if max_box.x / max_box.y > aspect {
+            Vec2::new(max_box.y * aspect, max_box.y)
+        } else {
+            Vec2::new(max_box.x, max_box.x / aspect)
+        };
+        let frame_rect = Rect::from_center_size(area_rect.center(), frame_size);
+
+        if area_resp.clicked() {
+            if self.meta.is_some() {
+                self.toggle_play();
+            } else {
+                self.open_video_dialog();
+            }
+        }
+
+        if let Some(tex) = self.preview_tex.as_ref() {
+            ui.painter().image(
+                tex.id(),
+                frame_rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+
+            let top_left_text = if let Some((idx, ref clip)) = active_match {
+                format!("CLIP {} · {:.1}s – {:.1}s", idx + 1, clip.start, clip.end)
+            } else if self.mode == PreviewMode::Gif {
+                "GIF PREVIEW EMPTY".into()
+            } else {
+                "SOURCE VIDEO".into()
+            };
+            draw_overlay_chip(
+                ui.painter(),
+                frame_rect.left_top() + Vec2::new(8.0, 8.0),
+                &top_left_text,
+                false,
+            );
+            let top_right_text = if self.mode == PreviewMode::Gif && total_gif > 0.0 {
+                format!("{} / {} GIF", fmt_time(self.gif_time), fmt_time(total_gif))
+            } else {
+                format!("{} / {}", fmt_time(self.current_time), fmt_time(duration))
+            };
+            draw_overlay_chip(
+                ui.painter(),
+                frame_rect.right_top() + Vec2::new(-8.0, 8.0),
+                &top_right_text,
+                true,
+            );
+
+            if self.mode == PreviewMode::Gif {
+                draw_overlay_chip(
+                    ui.painter(),
+                    frame_rect.right_bottom() + Vec2::new(-8.0, -28.0),
+                    &format!("Loop: {}", self.settings.loop_mode.label()),
+                    true,
                 );
-
-                // Preview area (reserves 48px at bottom for transport bar)
-                let avail = ui.available_size();
-                let preview_h = (avail.y - 50.0).max(160.0);
-                let (area_rect, area_resp) =
-                    ui.allocate_exact_size(Vec2::new(avail.x, preview_h), Sense::click());
+                let pct = if total_gif > 0.0 {
+                    (self.gif_time / total_gif).clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                };
+                let bar_bg = Rect::from_min_max(
+                    Pos2::new(frame_rect.left(), frame_rect.bottom() - 3.0),
+                    frame_rect.right_bottom(),
+                );
                 ui.painter()
-                    .rect_filled(area_rect, CornerRadius::ZERO, Color32::from_rgb(0x0b, 0x0d, 0x12));
-
-                let aspect = if let Some(meta) = self.meta.as_ref() {
-                    if meta.width > 0 && meta.height > 0 {
-                        meta.width as f32 / meta.height as f32
-                    } else {
-                        16.0 / 9.0
-                    }
-                } else {
-                    16.0 / 9.0
-                };
-
-                let pad = Vec2::new(22.0, 14.0);
-                let max_box = (area_rect.size() - pad * 2.0).max(Vec2::splat(64.0));
-                let frame_size = if max_box.x / max_box.y > aspect {
-                    Vec2::new(max_box.y * aspect, max_box.y)
-                } else {
-                    Vec2::new(max_box.x, max_box.x / aspect)
-                };
-                let frame_rect = Rect::from_center_size(area_rect.center(), frame_size);
-
-                // Click video frame to toggle play/open
-                if area_resp.clicked() {
-                    if self.meta.is_some() {
-                        self.toggle_play();
-                    } else {
-                        self.open_video_dialog();
-                    }
-                }
-
-                // Draw video frame or empty drop zone
-                let frame_border_col = if let Some((_, ref clip)) = active_match {
-                    with_alpha(clip.color, 180)
-                } else {
-                    Color32::from_rgb(0x2c, 0x33, 0x45)
-                };
+                    .rect_filled(bar_bg, CornerRadius::ZERO, with_alpha(Color32::WHITE, 40));
+                let bar_fill = Rect::from_min_max(
+                    bar_bg.left_top(),
+                    Pos2::new(bar_bg.left() + bar_bg.width() * pct, bar_bg.bottom()),
+                );
                 ui.painter()
-                    .rect_filled(frame_rect, CornerRadius::same(10), Color32::from_rgb(0x10, 0x15, 0x21));
+                    .rect_filled(bar_fill, CornerRadius::ZERO, visuals.selection.bg_fill);
+            }
 
-                if let Some(tex) = self.preview_tex.as_ref() {
-                    ui.painter().image(
-                        tex.id(),
-                        frame_rect,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
+            if !self.playing {
+                let c = frame_rect.center();
+                ui.painter()
+                    .circle_filled(c, 24.0, Color32::from_rgba_unmultiplied(0, 0, 0, 150));
+                let tri = vec![
+                    c + Vec2::new(-6.0, -8.0),
+                    c + Vec2::new(-6.0, 8.0),
+                    c + Vec2::new(9.0, 0.0),
+                ];
+                ui.painter()
+                    .add(egui::Shape::convex_polygon(tri, Color32::WHITE, Stroke::NONE));
+            }
 
-                    // Top overlay chips
-                    let top_left_text = if let Some((idx, ref clip)) = active_match {
-                        format!("CLIP {} · {:.1}s – {:.1}s", idx + 1, clip.start, clip.end)
-                    } else if self.mode == PreviewMode::Gif {
-                        "GIF PREVIEW EMPTY".into()
-                    } else {
-                        "SOURCE VIDEO".into()
-                    };
-                    draw_overlay_chip(
-                        ui.painter(),
-                        frame_rect.left_top() + Vec2::new(10.0, 10.0),
-                        &top_left_text,
-                        false,
-                    );
-                    let top_right_text = if self.mode == PreviewMode::Gif && total_gif > 0.0 {
-                        format!("{} / {} GIF", fmt_time(self.gif_time), fmt_time(total_gif))
-                    } else {
-                        format!("{} / {}", fmt_time(self.current_time), fmt_time(duration))
-                    };
-                    draw_overlay_chip(
-                        ui.painter(),
-                        frame_rect.right_top() + Vec2::new(-10.0, 10.0),
-                        &top_right_text,
-                        true,
-                    );
-
-                    // Loop chip in GIF mode
-                    if self.mode == PreviewMode::Gif {
-                        let loop_text = format!("Loop: {}", self.settings.loop_mode.label());
-                        draw_overlay_chip(
-                            ui.painter(),
-                            frame_rect.right_bottom() + Vec2::new(-10.0, -30.0),
-                            &loop_text,
-                            true,
-                        );
-                        // Bottom progress bar
-                        let pct = if total_gif > 0.0 {
-                            (self.gif_time / total_gif).clamp(0.0, 1.0) as f32
-                        } else {
-                            0.0
-                        };
-                        let bar_bg = Rect::from_min_max(
-                            Pos2::new(frame_rect.left(), frame_rect.bottom() - 3.0),
-                            frame_rect.right_bottom(),
-                        );
-                        ui.painter()
-                            .rect_filled(bar_bg, CornerRadius::ZERO, with_alpha(Color32::WHITE, 30));
-                        let bar_fill = Rect::from_min_max(
-                            bar_bg.left_top(),
-                            Pos2::new(bar_bg.left() + bar_bg.width() * pct, bar_bg.bottom()),
-                        );
-                        ui.painter()
-                            .rect_filled(bar_fill, CornerRadius::ZERO, ACCENT);
-                    }
-
-                    // Center play badge when paused
-                    if !self.playing {
-                        let c = frame_rect.center();
-                        ui.painter()
-                            .circle_filled(c, 26.0, Color32::from_rgba_unmultiplied(10, 12, 17, 165));
-                        ui.painter().circle_stroke(
-                            c,
-                            26.0,
-                            Stroke::new(1.0, with_alpha(Color32::WHITE, 60)),
-                        );
-                        let tri = vec![
-                            c + Vec2::new(-6.0, -9.0),
-                            c + Vec2::new(-6.0, 9.0),
-                            c + Vec2::new(10.0, 0.0),
-                        ];
-                        ui.painter()
-                            .add(egui::Shape::convex_polygon(tri, Color32::WHITE, Stroke::NONE));
-                    }
-                } else {
-                    // Empty state prompt
-                    let c = frame_rect.center();
-                    ui.painter().text(
-                        c + Vec2::new(0.0, -14.0),
-                        Align2::CENTER_CENTER,
-                        "Drop a video here or click Select Video",
-                        FontId::proportional(17.0),
-                        TEXT_PRIMARY,
-                    );
-                    ui.painter().text(
-                        c + Vec2::new(0.0, 14.0),
-                        Align2::CENTER_CENTER,
-                        "MP4 · MKV · MOV · WebM · AVI · HEVC — opens instantly in FFmpeg 8.1",
-                        FontId::proportional(12.0),
-                        TEXT_MUTED,
-                    );
-                }
-
+            if let Some((_, ref clip)) = active_match {
                 ui.painter().rect_stroke(
                     frame_rect,
-                    CornerRadius::same(10),
-                    Stroke::new(
-                        if active_match.is_some() { 2.0 } else { 1.0 },
-                        frame_border_col,
-                    ),
+                    CornerRadius::ZERO,
+                    Stroke::new(2.0, clip.color),
                     egui::StrokeKind::Inside,
                 );
+            }
+        } else {
+            let c = frame_rect.center();
+            ui.painter().text(
+                c + Vec2::new(0.0, -12.0),
+                Align2::CENTER_CENTER,
+                "Drop a video here or click Select Video",
+                FontId::proportional(16.0),
+                visuals.text_color(),
+            );
+            ui.painter().text(
+                c + Vec2::new(0.0, 12.0),
+                Align2::CENTER_CENTER,
+                "MP4 · MKV · MOV · WebM · AVI · HEVC",
+                FontId::proportional(12.0),
+                visuals.weak_text_color(),
+            );
+        }
 
-                // Transport bar separator
-                let tsep = ui.available_rect_before_wrap();
-                ui.painter().line_segment(
-                    [tsep.left_top(), tsep.right_top()],
-                    Stroke::new(1.0, BORDER_SUBTLE),
-                );
+        ui.separator();
 
-                // Transport bar
-                Frame::new()
-                    .inner_margin(Margin::symmetric(14, 9))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let has_video = self.meta.is_some();
-                            if small_btn(ui, "◀|", has_video).on_hover_text("Previous frame (←)").clicked() {
-                                self.playing = false;
-                                self.engine.pause();
-                                self.engine.step_frame(-1);
-                            }
-                            let play_label = if self.playing { "Pause" } else { "Play" };
-                            if small_btn(ui, play_label, has_video).on_hover_text("Play / Pause (Space)").clicked() {
-                                self.toggle_play();
-                            }
-                            if small_btn(ui, "|▶", has_video).on_hover_text("Next frame (→)").clicked() {
-                                self.playing = false;
-                                self.engine.pause();
-                                self.engine.step_frame(1);
-                            }
+        // Transport bar
+        ui.horizontal(|ui| {
+            let has_video = self.meta.is_some();
+            if ui
+                .add_enabled(has_video, egui::Button::new("◀|"))
+                .on_hover_text("Previous frame (←)")
+                .clicked()
+            {
+                self.playing = false;
+                self.engine.pause();
+                self.engine.step_frame(-1);
+            }
+            if ui
+                .add_enabled(
+                    has_video,
+                    egui::Button::new(if self.playing { "Pause" } else { "Play" }),
+                )
+                .on_hover_text("Play / Pause (Space)")
+                .clicked()
+            {
+                self.toggle_play();
+            }
+            if ui
+                .add_enabled(has_video, egui::Button::new("|▶"))
+                .on_hover_text("Next frame (→)")
+                .clicked()
+            {
+                self.playing = false;
+                self.engine.pause();
+                self.engine.step_frame(1);
+            }
 
-                            let timecode = if self.mode == PreviewMode::Gif && total_gif > 0.0 {
-                                format!("{} / {} GIF", fmt_time(self.gif_time), fmt_time(total_gif))
-                            } else {
-                                format!("{} / {}", fmt_time(self.current_time), fmt_time(duration))
-                            };
-                            Frame::new()
-                                .fill(BG_INPUT)
-                                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::symmetric(10, 5))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(timecode)
-                                            .monospace()
-                                            .size(12.0)
-                                            .color(TEXT_PRIMARY),
-                                    );
-                                });
+            let timecode = if self.mode == PreviewMode::Gif && total_gif > 0.0 {
+                format!("{} / {} GIF", fmt_time(self.gif_time), fmt_time(total_gif))
+            } else {
+                format!("{} / {}", fmt_time(self.current_time), fmt_time(duration))
+            };
+            ui.monospace(timecode);
 
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let add3 = egui::Button::new(
-                                    RichText::new("+ Add 3s Clip")
-                                        .size(12.0)
-                                        .color(Color32::from_rgb(0xff, 0xb1, 0x9e)),
-                                )
-                                .fill(BG_ELEVATED)
-                                .stroke(Stroke::new(1.0, with_alpha(ACCENT, 120)))
-                                .corner_radius(CornerRadius::same(6));
-                                if ui.add_enabled(has_video, add3).clicked() {
-                                    let s = self.current_time;
-                                    self.add_clip(s, s + 3.0);
-                                }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add_enabled(has_video, egui::Button::new("+ Add 3s Clip"))
+                    .clicked()
+                {
+                    let s = self.current_time;
+                    self.add_clip(s, s + 3.0);
+                }
 
-                                if small_btn(ui, "Mark End [O]", has_video && self.pending_in.is_some())
-                                    .clicked()
-                                {
-                                    self.mark_out();
-                                }
+                if ui
+                    .add_enabled(
+                        has_video && self.pending_in.is_some(),
+                        egui::Button::new("Mark End [O]"),
+                    )
+                    .clicked()
+                {
+                    self.mark_out();
+                }
 
-                                let mark_in_btn = egui::Button::new(
-                                    RichText::new("Mark Start [I]").size(12.0).color(
-                                        if self.pending_in.is_some() {
-                                            AMBER_SOFT_TEXT
-                                        } else {
-                                            TEXT_PRIMARY
-                                        },
-                                    ),
-                                )
-                                .fill(if self.pending_in.is_some() {
-                                    with_alpha(AMBER, 36)
-                                } else {
-                                    BG_ELEVATED
-                                })
-                                .stroke(Stroke::new(
-                                    1.0,
-                                    if self.pending_in.is_some() {
-                                        with_alpha(AMBER, 165)
-                                    } else {
-                                        BORDER
-                                    },
-                                ))
-                                .corner_radius(CornerRadius::same(6));
-                                if ui.add_enabled(has_video, mark_in_btn).clicked() {
-                                    self.mark_in();
-                                }
+                if ui
+                    .add_enabled(
+                        has_video,
+                        egui::Button::new("Mark Start [I]").selected(self.pending_in.is_some()),
+                    )
+                    .clicked()
+                {
+                    self.mark_in();
+                }
 
-                                if let Some(in_t) = self.pending_in {
-                                    Frame::new()
-                                        .fill(with_alpha(AMBER, 26))
-                                        .stroke(Stroke::new(1.0, with_alpha(AMBER, 75)))
-                                        .corner_radius(CornerRadius::same(6))
-                                        .inner_margin(Margin::symmetric(8, 4))
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new(format!("IN {}", fmt_time(in_t)))
-                                                    .monospace()
-                                                    .size(11.0)
-                                                    .color(AMBER_SOFT_TEXT),
-                                            );
-                                        });
-                                }
-                            });
-                        });
-                    });
+                if let Some(in_t) = self.pending_in {
+                    ui.colored_label(
+                        visuals.warn_fg_color,
+                        RichText::new(format!("IN {}", fmt_time(in_t))).monospace(),
+                    );
+                }
             });
+        });
     }
 
     fn render_export_modal(&mut self, ctx: &egui::Context) {
@@ -1104,69 +942,35 @@ impl StitcherApp {
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .fixed_size(Vec2::new(430.0, 210.0))
-                .frame(
-                    Frame::new()
-                        .fill(BG_PANEL)
-                        .stroke(Stroke::new(1.0, BORDER))
-                        .corner_radius(CornerRadius::same(12))
-                        .inner_margin(Margin::same(18)),
-                )
                 .show(ctx, |ui| {
-                    ui.label(
-                        RichText::new(&modal.status)
-                            .size(12.5)
-                            .color(if modal.failed {
-                                ERROR_RED
-                            } else {
-                                TEXT_SECONDARY
-                            }),
+                    if modal.failed {
+                        ui.colored_label(ui.visuals().error_fg_color, &modal.status);
+                    } else {
+                        ui.label(&modal.status);
+                    }
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::ProgressBar::new(modal.fraction)
+                            .show_percentage(),
                     );
+                    ui.add_space(8.0);
+                    Frame::group(ui.style()).show(ui, |ui| {
+                        ui.monospace(&modal.summary);
+                    });
                     ui.add_space(10.0);
-
-                    let bar = egui::ProgressBar::new(modal.fraction)
-                        .fill(ACCENT)
-                        .desired_height(10.0)
-                        .show_percentage();
-                    ui.add(bar);
-                    ui.add_space(10.0);
-
-                    Frame::new()
-                        .fill(BG_INPUT)
-                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::same(10))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(&modal.summary)
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(TEXT_SECONDARY),
-                            );
-                        });
-                    ui.add_space(12.0);
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if modal.done {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Done").color(Color32::WHITE).strong(),
-                                    )
-                                    .fill(ACCENT)
-                                    .corner_radius(CornerRadius::same(6))
-                                    .min_size(Vec2::new(76.0, 28.0)),
-                                )
-                                .clicked()
-                            {
+                            if ui.button("Done").clicked() {
                                 close = true;
                             }
                             if !modal.failed && !modal.cancelled {
-                                if small_btn(ui, "Preview Stitched GIF", true).clicked() {
+                                if ui.button("Preview Stitched GIF").clicked() {
                                     close = true;
                                     open_preview = true;
                                 }
                             }
-                        } else if small_btn(ui, "Cancel", true).clicked() {
+                        } else if ui.button("Cancel").clicked() {
                             cancel = true;
                         }
                     });
@@ -1201,13 +1005,10 @@ impl StitcherApp {
             .order(egui::Order::Foreground)
             .interactable(false)
             .show(ctx, |ui| {
-                Frame::new()
-                    .fill(Color32::from_rgb(0x1f, 0x24, 0x32))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(0x39, 0x42, 0x5a)))
-                    .corner_radius(CornerRadius::same(255))
-                    .inner_margin(Margin::symmetric(14, 8))
+                Frame::popup(ui.style())
+                    .inner_margin(Margin::symmetric(12, 6))
                     .show(ui, |ui| {
-                        ui.label(RichText::new(msg).size(12.0).color(TEXT_PRIMARY));
+                        ui.label(msg);
                     });
             });
     }
@@ -1219,57 +1020,32 @@ impl eframe::App for StitcherApp {
         self.pump_events(&ctx);
         self.handle_shortcuts_and_drops(&ctx);
 
-        // Background fill
-        let screen = ui.max_rect();
-        ui.painter().rect_filled(screen, CornerRadius::ZERO, BG_APP);
-
         if let Some(err) = self.fatal_error.clone() {
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.centered_and_justified(|ui| {
-                    ui.label(RichText::new(err).color(ERROR_RED).size(15.0));
+                    ui.colored_label(ui.visuals().error_fg_color, err);
                 });
             });
             return;
         }
 
-        // Top bar
         self.render_topbar(ui, &ctx);
-
-        // Bottom timeline panel
         self.render_timeline(ui);
-
-        // Right sidebar
         self.render_sidebar(ui);
 
-        // Center preview stage
-        egui::CentralPanel::default()
-            .frame(Frame::new().fill(BG_APP).inner_margin(Margin {
-                left: 10,
-                right: 5,
-                top: 5,
-                bottom: 5,
-            }))
-            .show(ui, |ui| {
-                self.render_stage(ui);
-            });
+        egui::CentralPanel::default().show(ui, |ui| {
+            self.render_stage(ui);
+        });
 
         self.render_export_modal(&ctx);
         self.render_toast(&ctx);
     }
 }
 
-pub fn small_btn(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
-    let btn = egui::Button::new(RichText::new(label).size(12.0).color(TEXT_PRIMARY))
-        .fill(BG_ELEVATED)
-        .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(CornerRadius::same(6));
-    ui.add_enabled(enabled, btn)
-}
-
 fn draw_overlay_chip(painter: &egui::Painter, anchor: Pos2, text: &str, align_right: bool) {
     let font = FontId::monospace(11.0);
-    let galley = painter.layout_no_wrap(text.to_string(), font, Color32::from_rgb(0xe4, 0xe9, 0xf5));
-    let size = galley.size() + Vec2::new(14.0, 8.0);
+    let galley = painter.layout_no_wrap(text.to_string(), font, Color32::WHITE);
+    let size = galley.size() + Vec2::new(12.0, 6.0);
     let pos = if align_right {
         Pos2::new(anchor.x - size.x, anchor.y)
     } else {
@@ -1278,32 +1054,8 @@ fn draw_overlay_chip(painter: &egui::Painter, anchor: Pos2, text: &str, align_ri
     let rect = Rect::from_min_size(pos, size);
     painter.rect_filled(
         rect,
-        CornerRadius::same(6),
-        Color32::from_rgba_unmultiplied(10, 12, 17, 185),
+        CornerRadius::same(4),
+        Color32::from_rgba_unmultiplied(0, 0, 0, 175),
     );
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(6),
-        Stroke::new(1.0, with_alpha(Color32::WHITE, 36)),
-        egui::StrokeKind::Inside,
-    );
-    painter.galley(rect.min + Vec2::new(7.0, 4.0), galley, Color32::WHITE);
-}
-
-fn apply_dark_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = BG_APP;
-    visuals.window_fill = BG_PANEL;
-    visuals.faint_bg_color = BG_INPUT;
-    visuals.extreme_bg_color = BG_INPUT;
-    visuals.override_text_color = Some(TEXT_PRIMARY);
-    visuals.widgets.inactive.bg_fill = BG_ELEVATED;
-    visuals.widgets.inactive.weak_bg_fill = BG_ELEVATED;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x27, 0x2c, 0x3b);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x39, 0x41, 0x56));
-    visuals.widgets.active.bg_fill = ACCENT_HOVER;
-    visuals.selection.bg_fill = with_alpha(ACCENT, 80);
-    visuals.selection.stroke = Stroke::new(1.0, ACCENT);
-    ctx.set_visuals(visuals);
+    painter.galley(rect.min + Vec2::new(6.0, 3.0), galley, Color32::WHITE);
 }
