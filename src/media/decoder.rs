@@ -461,8 +461,26 @@ impl GifPlayState {
     }
 }
 
+/// Sub-millisecond wall-clock sleep for Windows (avoids 15.6 ms `thread::sleep` jitter).
+fn sleep_until(deadline: Instant) {
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        let rem = deadline - now;
+        if rem > Duration::from_millis(16) {
+            thread::sleep(rem - Duration::from_millis(14));
+        } else if rem > Duration::from_millis(2) {
+            thread::sleep(Duration::from_millis(1));
+        } else {
+            thread::yield_now();
+        }
+    }
+}
+
 /// Pre-decodes the entire stitched clip sequence at full CPU speed (no sleeping),
-/// matching the exporter's exact clip timestamps and sample grid.
+/// picking the frame closest to each target sample time for even cadence.
 fn build_gif_cache(
     s: &mut OpenSession,
     gs: &mut GifPlayState,
@@ -489,7 +507,6 @@ fn build_gif_cache(
     ctx.request_repaint();
 
     for (clip_idx, clip) in gs.clips.iter().enumerate() {
-        // Abort promptly if user paused/switched mode/opened another file.
         if cmd_seq.load(Ordering::Relaxed) != start_cmd_seq {
             return false;
         }
@@ -503,23 +520,68 @@ fn build_gif_cache(
             continue;
         };
         let mut next_sample = start;
-        let mut current = first;
+        let mut prev = first;
 
         loop {
             if cmd_seq.load(Ordering::Relaxed) != start_cmd_seq {
                 return false;
             }
-            while next_sample <= current.pts_sec.min(end) + 0.002 && next_sample < end - 0.0001 {
-                let bytes = current.pixels.len();
+            if prev.pts_sec >= end || cache_bytes >= GIF_CACHE_MAX_BYTES {
+                // Emit final sample if needed before leaving clip.
+                if next_sample < end - 0.0001 && cache_bytes + prev.pixels.len() <= GIF_CACHE_MAX_BYTES {
+                    cache_bytes += prev.pixels.len();
+                    gs.cache.push(DecodedFrame {
+                        width: prev.width,
+                        height: prev.height,
+                        pixels: Arc::clone(&prev.pixels),
+                        pts_sec: prev.pts_sec,
+                        gif_time_sec: Some(gif_time),
+                        clip_index: Some(clip_idx),
+                        seek_gen,
+                    });
+                    gif_time += step;
+                }
+                break;
+            }
+
+            let next = match s.next_frame_scaled(gs.preview_max_w, seek_gen) {
+                Ok(Some(f)) => f,
+                Ok(None) | Err(_) => {
+                    if next_sample < end - 0.0001
+                        && cache_bytes + prev.pixels.len() <= GIF_CACHE_MAX_BYTES
+                    {
+                        cache_bytes += prev.pixels.len();
+                        gs.cache.push(DecodedFrame {
+                            width: prev.width,
+                            height: prev.height,
+                            pixels: Arc::clone(&prev.pixels),
+                            pts_sec: prev.pts_sec,
+                            gif_time_sec: Some(gif_time),
+                            clip_index: Some(clip_idx),
+                            seek_gen,
+                        });
+                        gif_time += step;
+                    }
+                    break;
+                }
+            };
+
+            // Choose whichever frame (prev or next) is CLOSEST to `next_sample`
+            // so frame timing stays as smooth and even as possible.
+            while next_sample < end - 0.0001 && next_sample <= next.pts_sec {
+                let d_prev = (next_sample - prev.pts_sec).abs();
+                let d_next = (next.pts_sec - next_sample).abs();
+                let chosen = if d_prev <= d_next { &prev } else { &next };
+                let bytes = chosen.pixels.len();
                 if cache_bytes + bytes > GIF_CACHE_MAX_BYTES {
                     break;
                 }
                 cache_bytes += bytes;
                 gs.cache.push(DecodedFrame {
-                    width: current.width,
-                    height: current.height,
-                    pixels: Arc::clone(&current.pixels),
-                    pts_sec: current.pts_sec,
+                    width: chosen.width,
+                    height: chosen.height,
+                    pixels: Arc::clone(&chosen.pixels),
+                    pts_sec: chosen.pts_sec,
                     gif_time_sec: Some(gif_time),
                     clip_index: Some(clip_idx),
                     seek_gen,
@@ -534,13 +596,7 @@ fn build_gif_cache(
                 ctx.request_repaint();
             }
 
-            if current.pts_sec >= end || cache_bytes >= GIF_CACHE_MAX_BYTES {
-                break;
-            }
-            match s.next_frame_scaled(gs.preview_max_w, seek_gen) {
-                Ok(Some(f)) => current = f,
-                Ok(None) | Err(_) => break,
-            }
+            prev = next;
         }
     }
 
@@ -861,8 +917,8 @@ fn decoder_loop(
                             + Duration::from_secs_f64((frame.pts_sec - play_anchor_pts).max(0.0));
                         let now = Instant::now();
                         if target_wall > now {
-                            let wait = (target_wall - now).min(Duration::from_millis(120));
-                            thread::sleep(wait);
+                            let capped = target_wall.min(now + Duration::from_millis(120));
+                            sleep_until(capped);
                         } else if now.duration_since(target_wall) > Duration::from_millis(250) {
                             play_anchor_wall = now;
                             play_anchor_pts = frame.pts_sec;
@@ -918,7 +974,7 @@ fn decoder_loop(
                 let target_wall = gs.play_anchor_wall + frame_step * (gs.play_anchor_step as u32);
                 let now = Instant::now();
                 if target_wall > now {
-                    thread::sleep((target_wall - now).min(Duration::from_millis(80)));
+                    sleep_until(target_wall.min(now + Duration::from_millis(80)));
                     if cmd_seq.load(Ordering::Relaxed) != iter_cmd_seq {
                         continue;
                     }

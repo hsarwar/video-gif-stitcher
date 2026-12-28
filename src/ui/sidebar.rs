@@ -1,8 +1,8 @@
 use eframe::egui::{
-    self, Align, Color32, Frame, Layout, Panel, RichText, ScrollArea, Sense, Stroke, Vec2,
+    self, Align, Frame, Layout, Panel, RichText, ScrollArea, Sense, Stroke, Vec2,
 };
 
-use crate::state::{LoopMode, QualityPreset, parse_time_input, total_clip_duration};
+use crate::state::{parse_time_input, total_clip_duration};
 use crate::ui::StitcherApp;
 
 impl StitcherApp {
@@ -12,7 +12,6 @@ impl StitcherApp {
             .resizable(false)
             .show(ui, |ui| {
                 ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    // --- MARKED CLIPS ---
                     let total = total_clip_duration(&self.clips);
                     ui.horizontal(|ui| {
                         ui.strong(format!("Marked Clips ({})", self.clips.len()));
@@ -50,8 +49,9 @@ impl StitcherApp {
                                 ) {
                                     (Some(s), Some(e)) => {
                                         if s < 0.0 || e > dur || e <= s {
-                                            self.form_msg =
-                                                format!("Range must be 0 – {dur:.1}s (end > start).");
+                                            self.form_msg = format!(
+                                                "Range must be 0 – {dur:.1}s (end > start)."
+                                            );
                                         } else if self.add_clip(s, e) {
                                             self.form_msg.clear();
                                             self.add_start_text.clear();
@@ -76,11 +76,11 @@ impl StitcherApp {
                     if self.clips.is_empty() {
                         Frame::group(ui.style()).show(ui, |ui| {
                             ui.vertical_centered(|ui| {
-                                ui.add_space(8.0);
+                                ui.add_space(12.0);
                                 ui.weak(
                                     "No clips yet.\nEnter a range above, or press I and O while scrubbing.",
                                 );
-                                ui.add_space(8.0);
+                                ui.add_space(12.0);
                             });
                         });
                     } else {
@@ -96,14 +96,14 @@ impl StitcherApp {
 
                         for idx in 0..clip_count {
                             let clip = self.clips[idx].clone();
-                            let is_selected = self.selected_clip_id == Some(clip.id);
+                            let is_active = self.selected_clip_id == Some(clip.id);
                             let entry = self.edit_buffers.entry(clip.id).or_insert_with(|| {
                                 (format!("{:.1}s", clip.start), format!("{:.1}s", clip.end))
                             });
 
                             let mut frame = Frame::group(ui.style());
-                            if is_selected {
-                                frame = frame.stroke(Stroke::new(1.5, clip.color));
+                            if is_active {
+                                frame = frame.stroke(Stroke::new(2.0, clip.color));
                             }
 
                             let resp = frame
@@ -119,7 +119,8 @@ impl StitcherApp {
                                         if handle.drag_started() {
                                             self.dragging_clip_id = Some(clip.id);
                                         }
-                                        if handle.hovered() || self.dragging_clip_id == Some(clip.id) {
+                                        if handle.hovered() || self.dragging_clip_id == Some(clip.id)
+                                        {
                                             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                                         }
 
@@ -215,7 +216,6 @@ impl StitcherApp {
                                 if let Some(from_idx) =
                                     self.clips.iter().position(|c| c.id == drag_id)
                                 {
-                                    // Find nearest card slot by Y center so dropping between cards works cleanly.
                                     if let Some((to_idx, target_rect)) = card_rects
                                         .iter()
                                         .min_by_key(|(_, r)| (pos.y - r.center().y).abs() as i32)
@@ -270,8 +270,9 @@ impl StitcherApp {
                         }
                     }
 
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.weak("Drag ⋮⋮ to reorder final GIF");
+                        ui.weak("Drag ⋮⋮ to reorder · colored box tracks active clip");
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if !self.clips.is_empty() && ui.small_button("Clear all").clicked() {
                                 self.clips.clear();
@@ -283,127 +284,6 @@ impl StitcherApp {
                             }
                         });
                     });
-
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-
-                    // --- GIF OUTPUT SETTINGS ---
-                    ui.strong("GIF Output Settings");
-                    ui.add_space(6.0);
-
-                    ui.columns(2, |cols| {
-                        cols[0].vertical(|ui| {
-                            ui.label("Width");
-                            let cur_label = match self.settings.width {
-                                0 => "Original".to_string(),
-                                w => format!("{w} px"),
-                            };
-                            egui::ComboBox::from_id_salt("gif_width")
-                                .selected_text(cur_label)
-                                .width(ui.available_width())
-                                .show_ui(ui, |ui| {
-                                    for (val, label) in [
-                                        (480, "480 px"),
-                                        (640, "640 px"),
-                                        (720, "720 px"),
-                                        (0, "Original"),
-                                    ] {
-                                        ui.selectable_value(&mut self.settings.width, val, label);
-                                    }
-                                });
-                        });
-
-                        cols[1].vertical(|ui| {
-                            ui.label("Frame Rate");
-                            egui::ComboBox::from_id_salt("gif_fps")
-                                .selected_text(format!("{} fps", self.settings.fps))
-                                .width(ui.available_width())
-                                .show_ui(ui, |ui| {
-                                    for fps in [10u32, 15, 24] {
-                                        if ui
-                                            .selectable_value(
-                                                &mut self.settings.fps,
-                                                fps,
-                                                format!("{fps} fps"),
-                                            )
-                                            .changed()
-                                        {
-                                            self.sync_gif_settings_to_engine();
-                                        }
-                                    }
-                                });
-                        });
-                    });
-
-                    ui.add_space(6.0);
-                    ui.label("Playback Loop");
-                    let loop_changed = ui
-                        .horizontal(|ui| {
-                            let mut changed = false;
-                            for (val, label) in [
-                                (LoopMode::Forever, "Forever"),
-                                (LoopMode::PingPong, "Ping-Pong"),
-                                (LoopMode::Once, "Once"),
-                            ] {
-                                if ui
-                                    .selectable_value(&mut self.settings.loop_mode, val, label)
-                                    .changed()
-                                {
-                                    changed = true;
-                                }
-                            }
-                            changed
-                        })
-                        .inner;
-                    if loop_changed {
-                        self.sync_gif_settings_to_engine();
-                    }
-
-                    ui.add_space(6.0);
-                    ui.label("Quality / File Size");
-                    ui.horizontal(|ui| {
-                        for (val, label) in [
-                            (QualityPreset::Compact, "Compact"),
-                            (QualityPreset::Balanced, "Balanced"),
-                            (QualityPreset::High, "High"),
-                        ] {
-                            ui.selectable_value(&mut self.settings.quality, val, label);
-                        }
-                    });
-
-                    ui.add_space(8.0);
-                    let (src_w, src_h) = self
-                        .meta
-                        .as_ref()
-                        .map(|m| (m.width, m.height))
-                        .unwrap_or((1920, 1080));
-                    let (w, h, frames, mb) = self.settings.estimate(&self.clips, src_w, src_h);
-                    let warn_col = ui.visuals().warn_fg_color;
-                    Frame::group(ui.style()).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.weak("Estimated GIF Output (varies with motion)");
-                                ui.monospace(format!("{w}×{h} · {frames} frames"));
-                            });
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let est_text = if frames == 0 {
-                                    "0.0 MB".into()
-                                } else {
-                                    let low = (mb * 0.75).max(0.1);
-                                    let high = mb * 1.25;
-                                    format!("~{low:.1}–{high:.1} MB")
-                                };
-                                ui.colored_label(
-                                    warn_col,
-                                    RichText::new(est_text).monospace().strong(),
-                                );
-                            });
-                        });
-                    });
-
-                    // Silence unused import warning if any future tweak swaps Color32 usage
-                    let _ = Color32::TRANSPARENT;
                 });
             });
     }

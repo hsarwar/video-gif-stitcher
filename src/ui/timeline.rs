@@ -222,22 +222,14 @@ impl StitcherApp {
                                 ui.painter().rect_filled(
                                     block,
                                     CornerRadius::same(4),
-                                    with_alpha(clip.color, 65),
+                                    with_alpha(clip.color, if is_sel { 95 } else { 52 }),
                                 );
                                 ui.painter().rect_stroke(
                                     block,
                                     CornerRadius::same(4),
-                                    Stroke::new(2.0, clip.color),
+                                    Stroke::new(if is_sel { 2.5 } else { 1.5 }, clip.color),
                                     egui::StrokeKind::Inside,
                                 );
-                                if is_sel {
-                                    ui.painter().rect_stroke(
-                                        block.expand(2.0),
-                                        CornerRadius::same(5),
-                                        Stroke::new(1.5, visuals.text_color()),
-                                        egui::StrokeKind::Outside,
-                                    );
-                                }
 
                                 // Left & right trim grips
                                 for (is_left, gx) in [(true, block.left()), (false, block.right())]

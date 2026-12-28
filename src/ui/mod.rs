@@ -13,22 +13,29 @@ use crate::media::decoder::{DecoderEvent, VideoEngine};
 use crate::media::exporter::{ExportEvent, ExportJob};
 use crate::media::{VideoMeta, init_ffmpeg};
 use crate::state::{
-    CLIP_COLORS, Clip, ClipRange, ExportSettings, PreviewMode, find_clip_at_time, fmt_time,
-    map_gif_time_to_source, total_clip_duration, with_alpha,
+    CLIP_COLORS, Clip, ClipRange, ExportSettings, LoopMode, PreviewMode, QualityPreset,
+    find_clip_at_time, fmt_time, map_gif_time_to_source, total_clip_duration, with_alpha,
 };
 
 const THUMB_SLOTS: usize = 24;
 
+pub enum ExportModalStage {
+    Configure,
+    Running {
+        fraction: f32,
+        status: String,
+        summary: String,
+    },
+    Finished {
+        failed: bool,
+        cancelled: bool,
+        status: String,
+        summary: String,
+    },
+}
+
 pub struct ExportModalState {
-    pub open: bool,
-    pub fraction: f32,
-    pub status: String,
-    pub summary: String,
-    pub done: bool,
-    pub failed: bool,
-    pub cancelled: bool,
-    pub file_bytes: u64,
-    pub frame_count: u64,
+    pub stage: ExportModalStage,
 }
 
 pub struct StitcherApp {
@@ -389,6 +396,15 @@ impl StitcherApp {
         self.add_clip(a.min(b), a.max(b));
     }
 
+    pub fn open_export_popup(&mut self) {
+        if self.meta.is_none() || self.clips.is_empty() {
+            return;
+        }
+        self.export_modal = Some(ExportModalState {
+            stage: ExportModalStage::Configure,
+        });
+    }
+
     pub fn start_export(&mut self, ctx: &egui::Context) {
         let Some(meta) = self.meta.as_ref() else {
             return;
@@ -457,15 +473,11 @@ impl StitcherApp {
         );
 
         self.export_modal = Some(ExportModalState {
-            open: true,
-            fraction: 0.0,
-            status: "Starting in-process FFmpeg export...".into(),
-            summary,
-            done: false,
-            failed: false,
-            cancelled: false,
-            file_bytes: 0,
-            frame_count: 0,
+            stage: ExportModalStage::Running {
+                fraction: 0.0,
+                status: "Starting in-process FFmpeg export...".into(),
+                summary,
+            },
         });
 
         self.export_job = Some(ExportJob::start(
@@ -501,6 +513,17 @@ impl StitcherApp {
                     }
                     if let Some(gt) = frame.gif_time_sec {
                         self.gif_time = gt;
+                    }
+                    // Highlight whichever clip is currently playing (tracks live playback!).
+                    if self.mode == PreviewMode::Gif {
+                        if let Some(cidx) = frame.clip_index {
+                            if let Some(clip) = self.clips.get(cidx) {
+                                self.selected_clip_id = Some(clip.id);
+                            }
+                        }
+                    } else if !self.clips.is_empty() && !self.scrubbing && self.trimming.is_none() {
+                        self.selected_clip_id =
+                            find_clip_at_time(&self.clips, frame.pts_sec).map(|(_, c)| c.id);
                     }
                     let size = [frame.width as usize, frame.height as usize];
                     let img = ColorImage::from_rgba_unmultiplied(size, &frame.pixels);
@@ -546,38 +569,64 @@ impl StitcherApp {
                 if let Some(modal) = self.export_modal.as_mut() {
                     match evt {
                         ExportEvent::Progress { fraction, status } => {
-                            modal.fraction = fraction;
-                            modal.status = status;
+                            if let ExportModalStage::Running {
+                                fraction: f,
+                                status: s,
+                                ..
+                            } = &mut modal.stage
+                            {
+                                *f = fraction;
+                                *s = status;
+                            }
                         }
                         ExportEvent::Done {
                             output_path,
                             file_bytes,
                             frame_count,
                         } => {
-                            modal.fraction = 1.0;
-                            modal.done = true;
-                            modal.file_bytes = file_bytes;
-                            modal.frame_count = frame_count;
+                            let summary = match &modal.stage {
+                                ExportModalStage::Running { summary, .. } => summary.clone(),
+                                _ => String::new(),
+                            };
                             let mb = file_bytes as f64 / (1024.0 * 1024.0);
-                            modal.status = format!(
-                                "Saved {} ({mb:.2} MB, {frame_count} frames)",
-                                output_path
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().into_owned())
-                                    .unwrap_or_default()
-                            );
+                            modal.stage = ExportModalStage::Finished {
+                                failed: false,
+                                cancelled: false,
+                                status: format!(
+                                    "Saved {} ({mb:.2} MB, {frame_count} frames)",
+                                    output_path
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_default()
+                                ),
+                                summary,
+                            };
                             finished = true;
                         }
                         ExportEvent::Cancelled => {
-                            modal.cancelled = true;
-                            modal.done = true;
-                            modal.status = "Export cancelled.".into();
+                            let summary = match &modal.stage {
+                                ExportModalStage::Running { summary, .. } => summary.clone(),
+                                _ => String::new(),
+                            };
+                            modal.stage = ExportModalStage::Finished {
+                                failed: false,
+                                cancelled: true,
+                                status: "Export cancelled.".into(),
+                                summary,
+                            };
                             finished = true;
                         }
                         ExportEvent::Error(e) => {
-                            modal.failed = true;
-                            modal.done = true;
-                            modal.status = format!("Export failed: {e}");
+                            let summary = match &modal.stage {
+                                ExportModalStage::Running { summary, .. } => summary.clone(),
+                                _ => String::new(),
+                            };
+                            modal.stage = ExportModalStage::Finished {
+                                failed: true,
+                                cancelled: false,
+                                status: format!("Export failed: {e}"),
+                                summary,
+                            };
                             finished = true;
                         }
                     }
@@ -667,11 +716,11 @@ impl StitcherApp {
                     if ui
                         .add_enabled(
                             export_enabled,
-                            egui::Button::new(format!("Export GIF ({total_gif:.1}s)")),
+                            egui::Button::new(format!("Export GIF ({total_gif:.1}s)…")),
                         )
                         .clicked()
                     {
-                        self.start_export(ctx);
+                        self.open_export_popup();
                     }
 
                     if ui.button("Select Video").clicked() {
@@ -819,6 +868,13 @@ impl StitcherApp {
                         ui.painter(),
                         frame_rect.left_bottom() + Vec2::new(8.0, -28.0),
                         &format!("Caching preview… {:.0}%", p * 100.0),
+                        false,
+                    );
+                } else {
+                    draw_overlay_chip(
+                        ui.painter(),
+                        frame_rect.left_bottom() + Vec2::new(8.0, -28.0),
+                        &format!("{} fps (GIF preview)", self.settings.fps),
                         false,
                     );
                 }
@@ -969,61 +1025,201 @@ impl StitcherApp {
     fn render_export_modal(&mut self, ctx: &egui::Context) {
         let mut close = false;
         let mut cancel = false;
+        let mut start_export = false;
         let mut open_preview = false;
+        let mut settings_changed = false;
+
+        let (src_w, src_h) = self
+            .meta
+            .as_ref()
+            .map(|m| (m.width, m.height))
+            .unwrap_or((1920, 1080));
+        let est = self.settings.estimate(&self.clips, src_w, src_h);
 
         if let Some(modal) = self.export_modal.as_ref() {
-            if modal.open {
-                egui::Window::new(if modal.done {
-                    if modal.failed {
-                        "Export Failed"
-                    } else if modal.cancelled {
-                        "Export Cancelled"
-                    } else {
-                        "Export Complete"
-                    }
-                } else {
-                    "Exporting GIF..."
-                })
+            let title = match &modal.stage {
+                ExportModalStage::Configure => "Export GIF Settings",
+                ExportModalStage::Running { .. } => "Exporting GIF…",
+                ExportModalStage::Finished {
+                    failed: true, ..
+                } => "Export Failed",
+                ExportModalStage::Finished {
+                    cancelled: true, ..
+                } => "Export Cancelled",
+                ExportModalStage::Finished { .. } => "Export Complete",
+            };
+
+            egui::Window::new(title)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                .fixed_size(Vec2::new(430.0, 210.0))
-                .show(ctx, |ui| {
-                    if modal.failed {
-                        ui.colored_label(ui.visuals().error_fg_color, &modal.status);
-                    } else {
-                        ui.label(&modal.status);
-                    }
-                    ui.add_space(8.0);
-                    ui.add(
-                        egui::ProgressBar::new(modal.fraction)
-                            .show_percentage(),
-                    );
-                    ui.add_space(8.0);
-                    Frame::group(ui.style()).show(ui, |ui| {
-                        ui.monospace(&modal.summary);
-                    });
-                    ui.add_space(10.0);
+                .fixed_size(Vec2::new(430.0, 260.0))
+                .show(ctx, |ui| match &modal.stage {
+                    ExportModalStage::Configure => {
+                        ui.columns(2, |cols| {
+                            cols[0].vertical(|ui| {
+                                ui.label("Width");
+                                let cur_label = match self.settings.width {
+                                    0 => "Original".to_string(),
+                                    w => format!("{w} px"),
+                                };
+                                egui::ComboBox::from_id_salt("modal_gif_width")
+                                    .selected_text(cur_label)
+                                    .width(ui.available_width())
+                                    .show_ui(ui, |ui| {
+                                        for (val, label) in [
+                                            (480, "480 px"),
+                                            (640, "640 px"),
+                                            (720, "720 px"),
+                                            (0, "Original"),
+                                        ] {
+                                            ui.selectable_value(
+                                                &mut self.settings.width,
+                                                val,
+                                                label,
+                                            );
+                                        }
+                                    });
+                            });
+                            cols[1].vertical(|ui| {
+                                ui.label("Frame Rate");
+                                egui::ComboBox::from_id_salt("modal_gif_fps")
+                                    .selected_text(format!("{} fps", self.settings.fps))
+                                    .width(ui.available_width())
+                                    .show_ui(ui, |ui| {
+                                        for fps in [10u32, 15, 20, 24] {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut self.settings.fps,
+                                                    fps,
+                                                    format!("{fps} fps"),
+                                                )
+                                                .changed()
+                                            {
+                                                settings_changed = true;
+                                            }
+                                        }
+                                    });
+                            });
+                        });
 
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if modal.done {
+                        ui.add_space(8.0);
+                        ui.label("Playback Loop");
+                        ui.horizontal(|ui| {
+                            for (val, label) in [
+                                (LoopMode::Forever, "Forever"),
+                                (LoopMode::PingPong, "Ping-Pong"),
+                                (LoopMode::Once, "Once"),
+                            ] {
+                                if ui
+                                    .selectable_value(&mut self.settings.loop_mode, val, label)
+                                    .changed()
+                                {
+                                    settings_changed = true;
+                                }
+                            }
+                        });
+
+                        ui.add_space(8.0);
+                        ui.label("Quality / File Size");
+                        ui.horizontal(|ui| {
+                            for (val, label) in [
+                                (QualityPreset::Compact, "Compact"),
+                                (QualityPreset::Balanced, "Balanced"),
+                                (QualityPreset::High, "High"),
+                            ] {
+                                ui.selectable_value(&mut self.settings.quality, val, label);
+                            }
+                        });
+
+                        ui.add_space(10.0);
+                        let (w, h, frames, mb) = est;
+                        let warn_col = ui.visuals().warn_fg_color;
+                        Frame::group(ui.style()).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.weak("Estimated GIF Output (varies with motion)");
+                                    ui.monospace(format!("{w}×{h} · {frames} frames"));
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let low = (mb * 0.75).max(0.1);
+                                    let high = mb * 1.25;
+                                    ui.colored_label(
+                                        warn_col,
+                                        RichText::new(format!("~{low:.1}–{high:.1} MB"))
+                                            .monospace()
+                                            .strong(),
+                                    );
+                                });
+                            });
+                        });
+
+                        ui.add_space(12.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("Save GIF…").clicked() {
+                                start_export = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                close = true;
+                            }
+                        });
+                    }
+                    ExportModalStage::Running {
+                        fraction,
+                        status,
+                        summary,
+                    } => {
+                        ui.label(status);
+                        ui.add_space(8.0);
+                        ui.add(egui::ProgressBar::new(*fraction).show_percentage());
+                        ui.add_space(8.0);
+                        Frame::group(ui.style()).show(ui, |ui| {
+                            ui.monospace(summary);
+                        });
+                        ui.add_space(10.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("Cancel").clicked() {
+                                cancel = true;
+                            }
+                        });
+                    }
+                    ExportModalStage::Finished {
+                        failed,
+                        cancelled,
+                        status,
+                        summary,
+                    } => {
+                        if *failed {
+                            ui.colored_label(ui.visuals().error_fg_color, status);
+                        } else {
+                            ui.label(status);
+                        }
+                        ui.add_space(8.0);
+                        Frame::group(ui.style()).show(ui, |ui| {
+                            ui.monospace(summary);
+                        });
+                        ui.add_space(10.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.button("Done").clicked() {
                                 close = true;
                             }
-                            if !modal.failed && !modal.cancelled {
+                            if !*failed && !*cancelled {
                                 if ui.button("Preview Stitched GIF").clicked() {
                                     close = true;
                                     open_preview = true;
                                 }
                             }
-                        } else if ui.button("Cancel").clicked() {
-                            cancel = true;
-                        }
-                    });
+                        });
+                    }
                 });
-            }
         }
 
+        if settings_changed {
+            self.sync_gif_settings_to_engine();
+        }
+        if start_export {
+            self.start_export(ctx);
+        }
         if cancel {
             if let Some(job) = self.export_job.as_ref() {
                 job.cancel();
