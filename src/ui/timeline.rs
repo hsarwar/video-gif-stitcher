@@ -349,11 +349,11 @@ impl StitcherApp {
                                         );
                                     }
                                     if let Some(st) = seek_target {
-                                        self.jump_to_time(st);
+                                        self.scrub_to_time(st);
                                         self.sync_gif_settings_to_engine();
                                     }
                                 } else if self.scrubbing {
-                                    self.jump_to_time(t);
+                                    self.scrub_to_time(t);
                                 }
                             }
                         }
@@ -361,6 +361,7 @@ impl StitcherApp {
                         if pointer_released {
                             self.trimming = None;
                             self.scrubbing = false;
+                            self.last_scrub_target = None;
                         }
 
                         // Playhead

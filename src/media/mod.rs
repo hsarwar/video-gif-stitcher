@@ -34,14 +34,17 @@ impl VideoMeta {
     }
 }
 
+use std::sync::Arc;
+
 #[derive(Debug, Clone)]
 pub struct DecodedFrame {
     pub width: u32,
     pub height: u32,
-    pub pixels: Vec<u8>, // tightly packed RGBA
+    pub pixels: Arc<Vec<u8>>, // tightly packed RGBA (Arc avoids memcpy when looping cached preview)
     pub pts_sec: f64,
     pub gif_time_sec: Option<f64>,
     pub clip_index: Option<usize>,
+    pub seek_gen: u64,
 }
 
 #[derive(Debug, Clone)]

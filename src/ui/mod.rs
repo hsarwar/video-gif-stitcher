@@ -66,6 +66,8 @@ pub struct StitcherApp {
     zoom: f32,
     trimming: Option<(u64, bool)>, // (clip_id, is_start_edge)
     scrubbing: bool,
+    last_scrub_target: Option<f64>,
+    gif_caching_progress: Option<f32>,
 
     // Export state
     export_job: Option<ExportJob>,
@@ -131,6 +133,8 @@ impl StitcherApp {
             zoom: 1.0,
             trimming: None,
             scrubbing: false,
+            last_scrub_target: None,
+            gif_caching_progress: None,
             export_job: None,
             export_modal: None,
             toast: None,
@@ -279,6 +283,25 @@ impl StitcherApp {
         let max_t = self.meta.as_ref().map(|m| m.duration).unwrap_or(0.0);
         let clamped = sec.clamp(0.0, max_t.max(0.0));
         self.current_time = clamped;
+        self.last_scrub_target = Some(clamped);
+        if self.meta.is_some() {
+            self.engine.seek(clamped);
+        }
+    }
+
+    /// Used during continuous mouse drag on the timeline / trim handle so holding
+    /// the mouse still sends ZERO duplicate seeks and never jitters.
+    pub fn scrub_to_time(&mut self, sec: f64) {
+        let max_t = self.meta.as_ref().map(|m| m.duration).unwrap_or(0.0);
+        let clamped = sec.clamp(0.0, max_t.max(0.0));
+        if self
+            .last_scrub_target
+            .is_some_and(|prev| (prev - clamped).abs() < 0.04)
+        {
+            return;
+        }
+        self.current_time = clamped;
+        self.last_scrub_target = Some(clamped);
         if self.meta.is_some() {
             self.engine.seek(clamped);
         }
@@ -305,6 +328,7 @@ impl StitcherApp {
                 self.show_toast("Add at least one clip to preview the GIF");
             }
         } else {
+            self.gif_caching_progress = None;
             self.playing = false;
             self.engine.pause();
             if self.meta.is_some() {
@@ -454,13 +478,27 @@ impl StitcherApp {
     }
 
     fn pump_events(&mut self, ctx: &egui::Context) {
+        let latest_gen = self.engine.current_seek_gen();
         for evt in self.engine.drain_events() {
             match evt {
                 DecoderEvent::Opened(meta) => {
                     self.meta = Some(meta);
                 }
+                DecoderEvent::GifCaching { progress } => {
+                    self.gif_caching_progress = Some(progress);
+                }
+                DecoderEvent::GifCacheReady => {
+                    self.gif_caching_progress = None;
+                }
                 DecoderEvent::Frame(frame) => {
-                    self.current_time = frame.pts_sec;
+                    // Drop outdated frames from earlier seeks so the image never jumps backward.
+                    if frame.seek_gen < latest_gen && frame.gif_time_sec.is_none() {
+                        continue;
+                    }
+                    // Keep the playhead locked to the user's cursor while actively scrubbing/trimming.
+                    if !self.scrubbing && self.trimming.is_none() {
+                        self.current_time = frame.pts_sec;
+                    }
                     if let Some(gt) = frame.gif_time_sec {
                         self.gif_time = gt;
                     }
@@ -776,6 +814,14 @@ impl StitcherApp {
             );
 
             if self.mode == PreviewMode::Gif {
+                if let Some(p) = self.gif_caching_progress {
+                    draw_overlay_chip(
+                        ui.painter(),
+                        frame_rect.left_bottom() + Vec2::new(8.0, -28.0),
+                        &format!("Caching preview… {:.0}%", p * 100.0),
+                        false,
+                    );
+                }
                 draw_overlay_chip(
                     ui.painter(),
                     frame_rect.right_bottom() + Vec2::new(-8.0, -28.0),

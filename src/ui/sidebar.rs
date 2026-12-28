@@ -89,7 +89,7 @@ impl StitcherApp {
                         let mut action_apply: Option<(u64, f64, f64)> = None;
                         let mut reorder: Option<(usize, usize)> = None;
                         let dur = self.meta.as_ref().map(|m| m.duration).unwrap_or(0.0);
-                        let pointer_pos = ui.input(|i| i.pointer.hover_pos());
+                        let pointer_pos = ui.input(|i| i.pointer.latest_pos());
                         let pointer_released = ui.input(|i| i.pointer.any_released());
                         let mut card_rects: Vec<(usize, egui::Rect)> = Vec::new();
                         let clip_count = self.clips.len();
@@ -109,15 +109,18 @@ impl StitcherApp {
                             let resp = frame
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        let handle = ui.add(
-                                            egui::Label::new(RichText::new("⋮⋮").weak())
-                                                .sense(Sense::drag()),
-                                        );
+                                        let handle = ui
+                                            .add(
+                                                egui::Button::new(RichText::new("⋮⋮").weak())
+                                                    .frame(false)
+                                                    .sense(Sense::click_and_drag()),
+                                            )
+                                            .on_hover_text("Drag up/down to reorder clip");
                                         if handle.drag_started() {
                                             self.dragging_clip_id = Some(clip.id);
                                         }
-                                        if handle.hovered() {
-                                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                                        if handle.hovered() || self.dragging_clip_id == Some(clip.id) {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                                         }
 
                                         let (dot_r, _) =
@@ -125,20 +128,35 @@ impl StitcherApp {
                                         ui.painter()
                                             .circle_filled(dot_r.center(), 4.0, clip.color);
 
-                                        ui.strong(format!("Clip {}", idx + 1));
-                                        ui.weak(format!("{:.1}s", clip.duration()));
+                                        if ui
+                                            .add(
+                                                egui::Label::new(
+                                                    RichText::new(format!(
+                                                        "Clip {} · {:.1}s",
+                                                        idx + 1,
+                                                        clip.duration()
+                                                    ))
+                                                    .strong(),
+                                                )
+                                                .sense(Sense::click()),
+                                            )
+                                            .on_hover_text("Click to jump to this clip")
+                                            .clicked()
+                                        {
+                                            action_jump = Some(clip.id);
+                                        }
 
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                             if ui
-                                                .small_button("✕")
-                                                .on_hover_text("Remove clip")
+                                                .small_button("Remove")
+                                                .on_hover_text("Delete this clip")
                                                 .clicked()
                                             {
                                                 action_remove = Some(clip.id);
                                             }
                                             if ui
-                                                .small_button("↗")
-                                                .on_hover_text("Jump to clip")
+                                                .small_button("Jump")
+                                                .on_hover_text("Jump playhead to clip start")
                                                 .clicked()
                                             {
                                                 action_jump = Some(clip.id);
@@ -189,9 +207,6 @@ impl StitcherApp {
                                 .response;
 
                             card_rects.push((idx, resp.rect));
-                            if resp.interact(Sense::click()).clicked() {
-                                action_jump = Some(clip.id);
-                            }
                             ui.add_space(4.0);
                         }
 
@@ -200,9 +215,10 @@ impl StitcherApp {
                                 if let Some(from_idx) =
                                     self.clips.iter().position(|c| c.id == drag_id)
                                 {
+                                    // Find nearest card slot by Y center so dropping between cards works cleanly.
                                     if let Some((to_idx, target_rect)) = card_rects
                                         .iter()
-                                        .find(|(_, r)| pos.y >= r.top() && pos.y <= r.bottom())
+                                        .min_by_key(|(_, r)| (pos.y - r.center().y).abs() as i32)
                                     {
                                         if *to_idx != from_idx {
                                             let y = if *to_idx < from_idx {
@@ -210,13 +226,13 @@ impl StitcherApp {
                                             } else {
                                                 target_rect.bottom() + 2.0
                                             };
-                                            let line_col = ui.visuals().text_color();
+                                            let line_col = ui.visuals().selection.stroke.color;
                                             ui.painter().line_segment(
                                                 [
                                                     egui::Pos2::new(target_rect.left(), y),
                                                     egui::Pos2::new(target_rect.right(), y),
                                                 ],
-                                                Stroke::new(2.0, line_col),
+                                                Stroke::new(2.5, line_col),
                                             );
                                             if pointer_released {
                                                 reorder = Some((from_idx, *to_idx));
