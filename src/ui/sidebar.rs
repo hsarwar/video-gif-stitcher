@@ -2,7 +2,7 @@ use eframe::egui::{
     self, Align, Frame, Layout, Panel, RichText, ScrollArea, Sense, Stroke, Vec2,
 };
 
-use crate::state::{parse_time_input, total_clip_duration};
+use crate::state::{fmt_time, parse_time_input, total_clip_duration};
 use crate::ui::StitcherApp;
 
 impl StitcherApp {
@@ -125,17 +125,18 @@ impl StitcherApp {
                                         }
 
                                         let (dot_r, _) =
-                                            ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                                            ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
                                         ui.painter()
-                                            .circle_filled(dot_r.center(), 4.0, clip.color);
+                                            .circle_filled(dot_r.center(), 5.0, clip.color);
 
                                         if ui
                                             .add(
                                                 egui::Label::new(
                                                     RichText::new(format!(
-                                                        "Clip {} · {:.1}s",
+                                                        "#{} · {}–{}",
                                                         idx + 1,
-                                                        clip.duration()
+                                                        fmt_time(clip.start),
+                                                        fmt_time(clip.end),
                                                     ))
                                                     .strong(),
                                                 )
@@ -207,7 +208,16 @@ impl StitcherApp {
                                 })
                                 .response;
 
-                            card_rects.push((idx, resp.rect));
+                            // Persistent color bar on left edge so you can always track each clip when reordering.
+                            let rect = resp.rect;
+                            ui.painter().line_segment(
+                                [
+                                    egui::Pos2::new(rect.left() + 2.5, rect.top() + 3.0),
+                                    egui::Pos2::new(rect.left() + 2.5, rect.bottom() - 3.0),
+                                ],
+                                Stroke::new(5.0, clip.color),
+                            );
+                            card_rects.push((idx, rect));
                             ui.add_space(4.0);
                         }
 

@@ -39,7 +39,13 @@ impl StitcherApp {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("+").clicked() {
+                        let can_zoom_in = self.zoom < 12.0;
+                        let can_zoom_out = self.zoom > 1.05;
+                        if ui
+                            .add_enabled(can_zoom_in, egui::Button::new("+").small())
+                            .on_hover_text("Zoom in timeline")
+                            .clicked()
+                        {
                             self.zoom = (self.zoom + 0.5).min(12.0);
                         }
                         let zlabel = if (self.zoom - 1.0).abs() < 0.05 {
@@ -47,12 +53,21 @@ impl StitcherApp {
                         } else {
                             format!("{:.1}×", self.zoom)
                         };
-                        if ui.small_button(zlabel).clicked() {
+                        if ui
+                            .small_button(zlabel)
+                            .on_hover_text("Reset timeline zoom to fit entire video")
+                            .clicked()
+                        {
                             self.zoom = 1.0;
                         }
-                        if ui.small_button("−").clicked() {
+                        if ui
+                            .add_enabled(can_zoom_out, egui::Button::new("−").small())
+                            .on_hover_text("Zoom out timeline")
+                            .clicked()
+                        {
                             self.zoom = (self.zoom - 0.5).max(1.0);
                         }
+                        ui.weak("Zoom:");
                     });
                 });
 

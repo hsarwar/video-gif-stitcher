@@ -464,8 +464,17 @@ fn run_export(
 
     let gif_codec = ffmpeg::encoder::find(codec::Id::GIF)
         .ok_or_else(|| "FFmpeg GIF encoder not available".to_string())?;
-    let mut octx = format::output(&output_path)
-        .map_err(|e| format!("Could not create output '{}': {e}", output_path.display()))?;
+
+    // Write to a temp file in the destination folder and atomically replace `output_path`
+    // so overwriting an existing file either succeeds cleanly or reports a clear error
+    // (e.g. if the target GIF is locked by another app) without corrupting the original.
+    let tmp_path = output_path.with_file_name(format!(
+        ".vgs_tmp_{}.gif",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&tmp_path);
+    let mut octx = format::output(&tmp_path)
+        .map_err(|e| format!("Could not create temp output '{}': {e}", tmp_path.display()))?;
 
     let mut enc_ctx = codec::context::Context::new_with_codec(gif_codec)
         .encoder()
@@ -617,6 +626,22 @@ fn run_export(
 
     octx.write_trailer()
         .map_err(|e| format!("Failed to write GIF trailer: {e}"))?;
+    drop(octx);
+
+    // Replace existing destination cleanly.
+    if output_path.exists() {
+        if let Err(e) = std::fs::remove_file(&output_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Cannot overwrite '{}': {e} (is it open in another app?)",
+                output_path.display()
+            ));
+        }
+    }
+    std::fs::rename(&tmp_path, &output_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("Failed to save '{}': {e}", output_path.display())
+    })?;
 
     let bytes = std::fs::metadata(&output_path).map(|m| m.len()).unwrap_or(0);
     send_progress(tx, ctx, 1.0, "Export complete!");

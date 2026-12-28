@@ -31,6 +31,7 @@ pub enum ExportModalStage {
         cancelled: bool,
         status: String,
         summary: String,
+        output_path: PathBuf,
     },
 }
 
@@ -75,6 +76,9 @@ pub struct StitcherApp {
     scrubbing: bool,
     last_scrub_target: Option<f64>,
     gif_caching_progress: Option<f32>,
+    // Repeatable +0.5s clip extender state
+    extend_clip_id: Option<u64>,
+    extend_hold_next: Option<Instant>,
 
     // Export state
     export_job: Option<ExportJob>,
@@ -142,6 +146,8 @@ impl StitcherApp {
             scrubbing: false,
             last_scrub_target: None,
             gif_caching_progress: None,
+            extend_clip_id: None,
+            extend_hold_next: None,
             export_job: None,
             export_modal: None,
             toast: None,
@@ -183,6 +189,8 @@ impl StitcherApp {
         self.form_msg.clear();
         self.thumbnails = (0..THUMB_SLOTS).map(|_| None).collect();
         self.preview_tex = None;
+        self.extend_clip_id = None;
+        self.extend_hold_next = None;
         self.engine.open(path.clone());
         let name = path
             .file_name()
@@ -233,11 +241,75 @@ impl StitcherApp {
         true
     }
 
+    /// Creates a 0.5s clip at the playhead, or extends the active clip by +0.5s
+    /// when clicked repeatedly / held, always seeking straight to the new end frame.
+    pub fn extend_clip_half_second(&mut self) {
+        let Some(dur) = self.meta.as_ref().map(|m| m.duration.max(0.0)) else {
+            return;
+        };
+        if self.mode == PreviewMode::Gif {
+            self.set_mode(PreviewMode::Source);
+        }
+        if self.playing {
+            self.playing = false;
+            self.engine.pause();
+        }
+        const STEP: f64 = 0.5;
+
+        // If we already have an active extending clip whose end matches the playhead, grow it.
+        if let Some(cid) = self.extend_clip_id {
+            if let Some(c) = self.clips.iter_mut().find(|c| c.id == cid) {
+                if (c.end - self.current_time).abs() <= 0.6 {
+                    let new_end = ((c.end + STEP).min(dur) * 10.0).round() / 10.0;
+                    if new_end > c.end {
+                        c.end = new_end;
+                        let s = c.start;
+                        self.edit_buffers
+                            .insert(cid, (format!("{s:.1}s"), format!("{new_end:.1}s")));
+                        self.selected_clip_id = Some(cid);
+                        self.jump_to_time(new_end);
+                        self.sync_gif_settings_to_engine();
+                        return;
+                    }
+                    self.show_toast("Reached end of video");
+                    return;
+                }
+            }
+        }
+
+        // Otherwise start a fresh 0.5s clip at the current playhead and seek to its end.
+        let s = (self.current_time.max(0.0) * 10.0).round() / 10.0;
+        let e = ((s + STEP).min(dur) * 10.0).round() / 10.0;
+        if e - s < 0.2 {
+            self.show_toast("Not enough video left after playhead");
+            return;
+        }
+        let color = CLIP_COLORS[((self.next_clip_id - 1) as usize) % CLIP_COLORS.len()];
+        let clip = Clip {
+            id: self.next_clip_id,
+            start: s,
+            end: e,
+            color,
+        };
+        let cid = clip.id;
+        self.next_clip_id += 1;
+        self.selected_clip_id = Some(cid);
+        self.extend_clip_id = Some(cid);
+        self.edit_buffers
+            .insert(cid, (format!("{s:.1}s"), format!("{e:.1}s")));
+        self.clips.push(clip);
+        self.jump_to_time(e);
+        self.sync_gif_settings_to_engine();
+    }
+
     pub fn remove_clip(&mut self, id: u64) {
         self.clips.retain(|c| c.id != id);
         self.edit_buffers.remove(&id);
         if self.selected_clip_id == Some(id) {
             self.selected_clip_id = self.clips.first().map(|c| c.id);
+        }
+        if self.extend_clip_id == Some(id) {
+            self.extend_clip_id = None;
         }
         let total = total_clip_duration(&self.clips);
         if self.gif_time > total {
@@ -433,9 +505,19 @@ impl StitcherApp {
             dialog = dialog.set_directory(dir);
         }
 
-        let Some(out_path) = dialog.save_file() else {
+        let Some(mut out_path) = dialog.save_file() else {
             return;
         };
+
+        // Ensure .gif extension even if user typed a bare name.
+        let has_gif_ext = out_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gif"));
+        if !has_gif_ext {
+            out_path.set_extension("gif");
+        }
+        let overwrote = out_path.exists();
 
         if let Some(parent) = out_path.parent() {
             let parent_buf = parent.to_path_buf();
@@ -458,11 +540,12 @@ impl StitcherApp {
             .collect::<Vec<_>>()
             .join(", ");
         let summary = format!(
-            "Output: {}\nCuts: {}\nFormat: {}×{} · {} fps · {:.1}s · {} · {}",
+            "Output: {}{}\nCuts: {}\nFormat: {}×{} · {} fps · {:.1}s · {} · {}",
             out_path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| out_path.display().to_string()),
+            if overwrote { " (replacing existing)" } else { "" },
             cuts_desc,
             w,
             h,
@@ -600,6 +683,7 @@ impl StitcherApp {
                                         .unwrap_or_default()
                                 ),
                                 summary,
+                                output_path,
                             };
                             finished = true;
                         }
@@ -613,6 +697,7 @@ impl StitcherApp {
                                 cancelled: true,
                                 status: "Export cancelled.".into(),
                                 summary,
+                                output_path: PathBuf::new(),
                             };
                             finished = true;
                         }
@@ -626,6 +711,7 @@ impl StitcherApp {
                                 cancelled: false,
                                 status: format!("Export failed: {e}"),
                                 summary,
+                                output_path: PathBuf::new(),
                             };
                             finished = true;
                         }
@@ -984,12 +1070,28 @@ impl StitcherApp {
             ui.monospace(timecode);
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .add_enabled(has_video, egui::Button::new("+ Add 3s Clip"))
-                    .clicked()
-                {
-                    let s = self.current_time;
-                    self.add_clip(s, s + 3.0);
+                let add_half = ui
+                    .add_enabled(
+                        has_video,
+                        egui::Button::new("+0.5s").sense(Sense::click_and_drag()),
+                    )
+                    .on_hover_text(
+                        "Click or hold to start/extend a clip by +0.5s and seek to its end",
+                    );
+                if add_half.clicked() || add_half.drag_started() {
+                    self.extend_clip_half_second();
+                    self.extend_hold_next = Some(Instant::now() + Duration::from_millis(320));
+                } else if add_half.is_pointer_button_down_on() {
+                    let now = Instant::now();
+                    if let Some(next_at) = self.extend_hold_next {
+                        if now >= next_at {
+                            self.extend_clip_half_second();
+                            self.extend_hold_next = Some(now + Duration::from_millis(160));
+                        }
+                        ui.ctx().request_repaint_after(Duration::from_millis(40));
+                    }
+                } else if self.extend_hold_next.is_some() {
+                    self.extend_hold_next = None;
                 }
 
                 if ui
@@ -1188,6 +1290,7 @@ impl StitcherApp {
                         cancelled,
                         status,
                         summary,
+                        output_path,
                     } => {
                         if *failed {
                             ui.colored_label(ui.visuals().error_fg_color, status);
@@ -1207,6 +1310,13 @@ impl StitcherApp {
                                 if ui.button("Preview Stitched GIF").clicked() {
                                     close = true;
                                     open_preview = true;
+                                }
+                                if let Some(parent) = output_path.parent() {
+                                    if parent.is_dir() && ui.button("Open Folder").clicked() {
+                                        let _ = std::process::Command::new("explorer")
+                                            .arg(parent)
+                                            .spawn();
+                                    }
                                 }
                             }
                         });
