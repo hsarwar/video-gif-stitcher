@@ -1,4 +1,6 @@
 /target
+/dist
+/.deps
 *.pdb
 *.log
 .DS_Store

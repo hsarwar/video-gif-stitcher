@@ -1,0 +1,14 @@
+[package]
+name = "video-gif-stitcher"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = "0.38.1"
+ffmpeg-the-third = "=5.0.0"
+rfd = "0.18.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = "symbols"
