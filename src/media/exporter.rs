@@ -360,6 +360,21 @@ fn build_paletteuse_graph(
     Ok(graph)
 }
 
+pub fn run_export_headless(
+    source_path: PathBuf,
+    output_path: PathBuf,
+    clips: Vec<ClipRange>,
+    settings: ExportSettings,
+    cancel: &AtomicBool,
+) -> Result<(u64, u64), String> {
+    let (tx, _rx) = mpsc::channel();
+    let ctx = egui::Context::default();
+    match run_export(source_path, output_path, clips, settings, cancel, &tx, &ctx)? {
+        Some(res) => Ok(res),
+        None => Err("Export cancelled".to_string()),
+    }
+}
+
 fn run_export(
     source_path: PathBuf,
     output_path: PathBuf,

@@ -228,6 +228,8 @@ pub fn frame_pts_sec(
 }
 
 /// Performs a backward keyframe seek in the given video stream's time_base.
+/// Uses `av_seek_frame` directly on `stream_index` with `AVSEEK_FLAG_BACKWARD`
+/// (avoiding `avformat_seek_file(-1, ..ts)` which returns EPERM on many MP4/MKV files).
 pub fn seek_backward(
     ictx: &mut ffmpeg::format::context::Input,
     stream_index: usize,
@@ -236,8 +238,54 @@ pub fn seek_backward(
 ) -> Result<(), String> {
     let clamped = target_sec.clamp(0.0, meta.duration.max(0.0));
     let abs_sec = meta.start_time_sec + clamped;
-    let ts_av = (abs_sec * f64::from(ffi::AV_TIME_BASE)).round() as i64;
-    let _ = stream_index;
-    ictx.seek(ts_av, ..ts_av)
-        .map_err(|e| format!("Seek to {clamped:.2}s failed: {e}"))
+    let tb = f64::from(meta.time_base);
+    let ts_stream = if tb > 0.0 && tb.is_finite() {
+        (abs_sec / tb).round() as i64
+    } else {
+        (abs_sec * f64::from(ffi::AV_TIME_BASE)).round() as i64
+    };
+    let sidx = if tb > 0.0 && tb.is_finite() {
+        stream_index as i32
+    } else {
+        -1
+    };
+
+    unsafe {
+        let rc = ffi::av_seek_frame(
+            ictx.as_mut_ptr(),
+            sidx,
+            ts_stream,
+            ffi::AVSEEK_FLAG_BACKWARD,
+        );
+        if rc >= 0 {
+            return Ok(());
+        }
+        // Fallback: looser range seek on the same stream.
+        let rc2 = ffi::avformat_seek_file(
+            ictx.as_mut_ptr(),
+            sidx,
+            i64::MIN,
+            ts_stream,
+            i64::MAX,
+            ffi::AVSEEK_FLAG_BACKWARD,
+        );
+        if rc2 >= 0 {
+            return Ok(());
+        }
+        // Final fallback: seek by AV_TIME_BASE on default stream.
+        let ts_av = (abs_sec * f64::from(ffi::AV_TIME_BASE)).round() as i64;
+        let rc3 = ffi::av_seek_frame(
+            ictx.as_mut_ptr(),
+            -1,
+            ts_av,
+            ffi::AVSEEK_FLAG_BACKWARD,
+        );
+        if rc3 >= 0 {
+            return Ok(());
+        }
+        Err(format!(
+            "Seek to {clamped:.2}s failed: {}",
+            ffmpeg::Error::from(rc)
+        ))
+    }
 }
