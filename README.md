@@ -2,7 +2,9 @@
 
 Cut the best moments out of a video and turn them into a GIF. A small, fast Windows app with a command line and an MCP server for AI assistants. Everything runs on your computer.
 
-![GIF Stitcher icon](assets/splice.png)
+**[Download for Windows](https://github.com/hsarwar/video-gif-stitcher/releases/latest/download/video-gif-stitcher-win64.zip)** (64-bit, 7 MB) · [All versions](https://github.com/hsarwar/video-gif-stitcher/releases)
+
+![GIF Stitcher with nine clips marked on the timeline of a video](assets/screenshot.png)
 
 ## What it does
 
@@ -16,9 +18,11 @@ Cut the best moments out of a video and turn them into a GIF. A small, fast Wind
 
 ## Run it
 
-1. Extract the download into a folder.
+1. [Download the zip](https://github.com/hsarwar/video-gif-stitcher/releases/latest/download/video-gif-stitcher-win64.zip) and extract it into a folder.
 2. Install FFmpeg, once. Right-click `setup.ps1` and choose **Run with PowerShell**. It downloads FFmpeg 8.1 (95 MB) and puts it beside the program.
 3. Open `video-gif-stitcher.exe` and drop a video on the window.
+
+The app is not signed, so Windows may show "Windows protected your PC" the first time. Choose **More info**, then **Run anyway**.
 
 If Windows blocks the script, run it from a terminal in that folder:
 
