@@ -53,6 +53,21 @@ const AUTO: Opt = opt(
     "COUNTxLENGTH",
     "Evenly spread clips instead, such as 9x1s",
 );
+const RANGE: Opt = opt(
+    "range",
+    "START-END",
+    "With auto or count: spread over this part only, such as 1:00-9:30",
+);
+const SKIP_END: Opt = opt(
+    "skip-end",
+    "TIME",
+    "With auto or count: ignore this much at the end, such as 10:00 for credits",
+);
+const SKIP_CLIPS: Opt = opt(
+    "skip-clips",
+    "NUMBERS",
+    "Leave out these clips, such as 7-9 or 2,5. The others stay the same",
+);
 const OUTPUT: Opt = opt(
     "output",
     "FILE",
@@ -75,11 +90,8 @@ pub const FRAME: Command = Command {
             "N",
             "This many evenly spread frames instead of exact times",
         ),
-        opt(
-            "range",
-            "START-END",
-            "Spread the frames over this part only (with count)",
-        ),
+        RANGE,
+        SKIP_END,
         opt("width", "PIXELS", "Shrink to this width"),
         OUTPUT,
         OVERWRITE,
@@ -91,6 +103,9 @@ pub const GIF: Command = Command {
     options: &[
         CLIP,
         AUTO,
+        RANGE,
+        SKIP_END,
+        SKIP_CLIPS,
         opt(
             "sheet",
             "COLSxROWS",
@@ -134,6 +149,9 @@ pub const VIDEO: Command = Command {
     options: &[
         CLIP,
         AUTO,
+        RANGE,
+        SKIP_END,
+        SKIP_CLIPS,
         opt(
             "lossless",
             "",
@@ -233,8 +251,24 @@ impl Args {
         Ok(())
     }
 
+    /// The part of the video that evenly spread clips or frames may use.
+    fn window(&self, duration: f64) -> Result<(f64, f64), String> {
+        match (self.get("range"), self.get("skip-end")) {
+            (Some(_), Some(_)) => Err("Use either range or skip-end, not both".into()),
+            (Some(range), None) => parse_range(range, duration),
+            (None, Some(skip)) => {
+                let end = duration - parse_time(skip, duration)?;
+                if end < MIN_CLIP {
+                    return Err("skip-end leaves nothing of the video".into());
+                }
+                Ok((0.0, end))
+            }
+            (None, None) => Ok((0.0, duration)),
+        }
+    }
+
     fn clips(&self, duration: f64) -> Result<Vec<ClipRange>, String> {
-        let ranges = match (self.get("auto"), self.has("clip")) {
+        let ranges: Vec<(f64, f64)> = match (self.get("auto"), self.has("clip")) {
             (Some(_), true) => return Err("Use either clip or auto, not both".into()),
             (None, false) => {
                 return Err("Choose clips, such as clip 1:20-1:22 or auto 9x1s".into());
@@ -247,14 +281,25 @@ impl Args {
                 if count > MAX_AUTO_CLIPS {
                     return Err(format!("Use at most {MAX_AUTO_CLIPS} clips"));
                 }
-                uniform_ranges(duration, length, count)?
+                let (from, to) = self.window(duration)?;
+                uniform_ranges(to - from, length, count)?
+                    .into_iter()
+                    .map(|(start, end)| (from + start, from + end))
+                    .collect()
+            }
+            (None, true) if self.has("range") || self.has("skip-end") => {
+                return Err("Use range and skip-end with auto, not clip".into());
             }
             (None, true) => self
                 .all("clip")
                 .map(|text| parse_range(text, duration))
                 .collect::<Result<_, _>>()?,
         };
-        Ok(ranges
+        let skipped = match self.get("skip-clips") {
+            Some(text) => parse_numbers(text, ranges.len())?,
+            None => Vec::new(),
+        };
+        let kept: Vec<_> = ranges
             .into_iter()
             .zip(1..)
             .map(|((start, end), id)| ClipRange {
@@ -262,7 +307,12 @@ impl Args {
                 start_us: (start * 1_000_000.0).round() as i64,
                 end_us: (end * 1_000_000.0).round() as i64,
             })
-            .collect())
+            .filter(|clip| !skipped.contains(&clip.id))
+            .collect();
+        if kept.is_empty() {
+            return Err("skip-clips leaves no clips".into());
+        }
+        Ok(kept)
     }
 
     fn gif_settings(&self, clips: usize) -> Result<ExportSettings, String> {
@@ -373,6 +423,25 @@ fn parse_size(text: &str) -> Result<u32, String> {
     Ok((kb * scale) as u32)
 }
 
+/// Clip numbers, from text such as 2,5 or 7-9.
+fn parse_numbers(text: &str, count: usize) -> Result<Vec<u64>, String> {
+    let mut numbers = Vec::new();
+    for part in text.split(',') {
+        let (first, last) = part.split_once(['-', '–']).unwrap_or((part, part));
+        let (first, last): (u64, u64) = first
+            .trim()
+            .parse()
+            .ok()
+            .zip(last.trim().parse().ok())
+            .ok_or_else(|| format!("Expected clip numbers such as 7-9 or 2,5, not '{text}'"))?;
+        if first < 1 || first > last || last > count as u64 {
+            return Err(format!("'{part}' is not among clips 1 to {count}"));
+        }
+        numbers.extend(first..=last);
+    }
+    Ok(numbers)
+}
+
 fn parse_time(text: &str, duration: f64) -> Result<f64, String> {
     let time = parse_time_input(text)
         .filter(|t| *t >= 0.0)
@@ -443,16 +512,15 @@ pub fn frames(
         (None, false) => return Err("Choose frames, such as at 1:20 or count 9".into()),
         (Some(count), false) => {
             let count = number("count", count, 1.0, most as f64)? as u32;
-            let (start, end) = match args.get("range") {
-                Some(range) => parse_range(range, duration)?,
-                None => (0.0, duration),
-            };
+            let (start, end) = args.window(duration)?;
             let share = (end - start) / count as f64;
             (0..count)
                 .map(|i| start + (i as f64 + 0.5) * share)
                 .collect()
         }
-        (None, true) if args.has("range") => return Err("Use range together with count".into()),
+        (None, true) if args.has("range") || args.has("skip-end") => {
+            return Err("Use range and skip-end with count, not at".into());
+        }
         (None, true) => args
             .all("at")
             .map(|t| parse_time(t, duration))
@@ -611,7 +679,8 @@ fn list_clips(clips: &[ClipRange]) -> String {
         .iter()
         .map(|c| {
             let (start, end) = (seconds(c.start_us), seconds(c.end_us));
-            format!("{}-{}", timecode(start), timecode(end))
+            // Keep the original numbers, so skip-clips can refer to them.
+            format!("{}) {}-{}", c.id, timecode(start), timecode(end))
         })
         .collect();
     format!(
@@ -669,6 +738,44 @@ mod tests {
         );
         assert!(args(&[("auto", "20x1s")]).clips(12.0).is_err());
         assert!(args(&[("auto", "101x0.2")]).clips(900.0).is_err());
+
+        let starts = |options: &[(&str, &str)]| {
+            let clips = args(options).clips(12.0)?;
+            Ok::<_, String>(clips.iter().map(|c| c.start_us / 1000).collect::<Vec<_>>())
+        };
+        let auto = ("auto", "4x1s");
+        assert_eq!(
+            starts(&[auto, ("range", "4-12")]).unwrap(),
+            [4500, 6500, 8500, 10500]
+        );
+        assert_eq!(
+            starts(&[auto, ("skip-end", "4")]).unwrap(),
+            [500, 2500, 4500, 6500]
+        );
+        assert_eq!(
+            starts(&[auto, ("skip-clips", "3-4")]).unwrap(),
+            [1000, 4000]
+        );
+        assert_eq!(
+            starts(&[auto, ("skip-clips", "1, 3")]).unwrap(),
+            [4000, 10000]
+        );
+        assert_eq!(
+            starts(&[("clip", "1-2"), ("clip", "5-6"), ("skip-clips", "1")]).unwrap(),
+            [5000]
+        );
+        for bad in [
+            [auto, ("skip-clips", "1-4")],
+            [auto, ("skip-clips", "5")],
+            [auto, ("skip-clips", "0")],
+            [auto, ("skip-clips", "last")],
+            [auto, ("skip-end", "12")],
+            [auto, ("skip-end", "9")],
+            [("clip", "1-2"), ("skip-end", "4")],
+            [("clip", "1-2"), ("range", "0-4")],
+        ] {
+            assert!(starts(&bad).is_err(), "{bad:?}");
+        }
 
         let s = args(&[
             ("sheet", "auto"),

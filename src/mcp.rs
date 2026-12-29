@@ -24,7 +24,9 @@ const FRAME_WIDTH: &str = "640";
 
 const INSTRUCTIONS: &str = "Works on video files on this computer. To find a moment, call \
     view_frames with count over the whole video, then again with range around the best match. \
-    Then pass exact times to make_gif or make_video.";
+    Then pass exact times to make_gif or make_video. For evenly spaced clips use auto; no \
+    need to look or calculate times. To redo a result without some clips, repeat the call with \
+    skip_clips and overwrite.";
 
 struct Tool {
     name: &'static str,
