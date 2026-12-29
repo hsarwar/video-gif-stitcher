@@ -2,6 +2,7 @@ mod cli;
 mod commands;
 mod mcp;
 mod media;
+mod setup;
 mod state;
 mod ui;
 
@@ -138,6 +139,18 @@ fn main() -> eframe::Result {
         println!("{APP_TITLE}");
         return Ok(());
     }
+    let with_window = args.get(1).is_none_or(|s| PathBuf::from(s).is_file());
+    if let Err(message) = setup::check_ffmpeg() {
+        eprintln!("{message}");
+        if with_window {
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title(APP_TITLE)
+                .set_description(message)
+                .show();
+        }
+        std::process::exit(1);
+    }
     if args.len() >= 3 && args[1] == "--selftest" {
         if let Err(e) = run_selftest(PathBuf::from(&args[2])) {
             eprintln!("SELFTEST FAILED: {e}");
@@ -146,7 +159,7 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     // A file dropped on the program still opens the window.
-    if args.get(1).is_some_and(|s| !PathBuf::from(s).is_file()) {
+    if !with_window {
         std::process::exit(cli::run(&args[1..]));
     }
 

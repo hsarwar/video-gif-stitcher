@@ -2,6 +2,7 @@ pub mod decoder;
 pub mod exporter;
 mod stamp;
 pub mod thumbs;
+mod turn;
 pub mod video;
 
 use std::path::{Path, PathBuf};
@@ -15,8 +16,10 @@ pub struct VideoMeta {
     pub file_name: String,
     pub duration: f64,
     pub start_time_sec: f64,
+    /// Size of the upright picture, after any turn.
     pub width: u32,
     pub height: u32,
+    pub turn: turn::Turn,
     pub fps: f64,
     pub codec_name: String,
     pub time_base: ffmpeg::Rational,
@@ -117,6 +120,7 @@ pub fn open_video_stream(
         .stream(stream_index)
         .ok_or_else(|| "Video stream vanished".to_string())?;
 
+    let turn = turn::Turn::of(&video_stream);
     let start_time_raw = video_stream.start_time();
     let start_time_sec = if start_time_raw != ffi::AV_NOPTS_VALUE {
         start_time_raw as f64 * f64::from(time_base)
@@ -174,8 +178,7 @@ pub fn open_video_stream(
         .map(|c| c.name().to_uppercase())
         .unwrap_or_else(|| "VIDEO".to_string());
 
-    let width = decoder.width();
-    let height = decoder.height();
+    let (width, height) = turn.size((decoder.width(), decoder.height()));
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -188,6 +191,7 @@ pub fn open_video_stream(
         start_time_sec,
         width,
         height,
+        turn,
         fps,
         codec_name,
         time_base,

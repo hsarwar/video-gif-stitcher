@@ -1,0 +1,6 @@
+avutil-60.dll
+swscale-9.dll
+avcodec-62.dll
+avformat-62.dll
+avfilter-11.dll
+avdevice-62.dll

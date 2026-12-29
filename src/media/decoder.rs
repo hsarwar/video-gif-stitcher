@@ -239,7 +239,11 @@ impl OpenSession {
         let src_fmt = decoded.format();
         let src_w = decoded.width();
         let src_h = decoded.height();
-        let (dst_w, dst_h) = fit_width(src_w, src_h, max_w);
+        // Scale in the stored direction, then turn the smaller picture.
+        let turn = self.meta.turn;
+        let (shown_w, shown_h) = turn.size((src_w, src_h));
+        let shown = fit_width(shown_w, shown_h, max_w);
+        let (dst_w, dst_h) = turn.size(shown);
 
         let cfg = (src_fmt, src_w, src_h, dst_w, dst_h);
         if self.scaler.is_none() || self.scaler_cfg != cfg {
@@ -261,7 +265,8 @@ impl OpenSession {
         let sws = self.scaler.as_mut().unwrap();
         sws.run(decoded, &mut rgba)
             .map_err(|e| format!("Frame scaling failed: {e}"))?;
-        Ok((dst_w, dst_h, Arc::new(copy_rgba_packed(&rgba))))
+        let pixels = copy_rgba_packed(&turn.upright(rgba));
+        Ok((shown.0, shown.1, Arc::new(pixels)))
     }
 
     pub(super) fn decode_next_raw(&mut self, out: &mut VideoFrame) -> Result<bool, String> {
@@ -446,7 +451,7 @@ impl GifPlayState {
         self.rate.counts(self.clips.iter().copied()).sum::<u64>() > self.buffer_capacity as u64
     }
 
-    fn start_stream(&mut self, path: PathBuf) {
+    fn start_stream(&mut self, path: PathBuf) -> thread::JoinHandle<()> {
         let (tx, rx) = mpsc::sync_channel(self.buffer_capacity.min(16));
         let clips = self.clips.clone();
         let rate = self.rate;
@@ -471,7 +476,7 @@ impl GifPlayState {
             if let Err(e) = result {
                 let _ = tx.send(Err(e));
             }
-        });
+        })
     }
 
     fn restart(&mut self, time: f64) {
@@ -645,6 +650,8 @@ struct Worker {
     mode: PreviewMode,
     playing: bool,
     gif_state: Option<GifPlayState>,
+    /// Preview streams that may still be finishing their last frame.
+    streams: Vec<thread::JoinHandle<()>>,
     play_anchor_wall: Instant,
     play_anchor_pts: f64,
 }
@@ -668,6 +675,7 @@ impl Worker {
             mode: PreviewMode::Source,
             playing: false,
             gif_state: None,
+            streams: Vec::new(),
             play_anchor_wall: Instant::now(),
             play_anchor_pts: 0.0,
         }
@@ -677,6 +685,11 @@ impl Worker {
         loop {
             while let Ok(cmd) = cmd_rx.try_recv() {
                 if matches!(cmd, ControlMsg::Shutdown) {
+                    // FFmpeg crashes if the program exits while a thread still uses it.
+                    self.gif_state = None;
+                    for stream in self.streams {
+                        let _ = stream.join();
+                    }
                     return;
                 }
                 self.handle(cmd);
@@ -882,7 +895,8 @@ impl Worker {
         let iter_cmd_seq = self.cmd_seq.load(Ordering::SeqCst);
         if !gs.cache_ready && gs.stream.is_none() {
             if gs.needs_stream() {
-                gs.start_stream(s.meta.path.clone());
+                self.streams.retain(|s| !s.is_finished());
+                self.streams.push(gs.start_stream(s.meta.path.clone()));
                 self.out.send(DecoderEvent::GifCacheReady);
             } else {
                 let sgen = self.seek_gen.load(Ordering::SeqCst);
@@ -1007,7 +1021,7 @@ mod tests {
             720,
         );
         assert!(gs.needs_stream());
-        gs.start_stream(path);
+        let stream = gs.start_stream(path);
         let frame = gs
             .stream
             .as_ref()
@@ -1017,6 +1031,8 @@ mod tests {
             .unwrap();
         assert_eq!((frame.width, frame.height), (1280, 720));
         assert!(frame.pixels == source.pixels);
+        drop(gs);
+        stream.join().unwrap();
     }
     #[test]
     #[ignore = "Set VGS_TEST_VIDEO to a 12s, 30 fps test pattern"]

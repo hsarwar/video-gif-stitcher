@@ -73,6 +73,7 @@ impl Shared {
 pub struct ThumbWorker {
     shared: Arc<Shared>,
     rx: Receiver<Thumb>,
+    thread: Option<thread::JoinHandle<()>>,
 }
 
 impl ThumbWorker {
@@ -80,10 +81,11 @@ impl ThumbWorker {
         let shared = Arc::new(Shared::default());
         let (tx, rx) = mpsc::channel();
         let worker = Arc::clone(&shared);
-        let _ = thread::Builder::new()
+        let thread = thread::Builder::new()
             .name("thumb-worker".into())
-            .spawn(move || run(path, [strip_w, hover_w], &worker, &tx, &notify));
-        Self { shared, rx }
+            .spawn(move || run(path, [strip_w, hover_w], &worker, &tx, &notify))
+            .ok();
+        Self { shared, rx, thread }
     }
 
     pub fn request_strip(&self, keys: Vec<Key>) {
@@ -105,6 +107,10 @@ impl Drop for ThumbWorker {
     fn drop(&mut self) {
         self.shared.wanted.lock().unwrap().closed = true;
         self.shared.cv.notify_one();
+        // FFmpeg crashes if the program exits while a thread still uses it.
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 

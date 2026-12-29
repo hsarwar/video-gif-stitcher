@@ -211,6 +211,11 @@ fn stream_clip_frames(
     mut on_frame: impl FnMut(VideoFrame, u64) -> Result<(), String>,
 ) -> Result<bool, String> {
     let (mut ictx, stream_index, mut decoder, meta) = open_video_stream(source_path)?;
+    // Crop and scale in the stored direction, then turn the smaller picture.
+    let crop = settings
+        .crop
+        .map(|c| meta.turn.source_area(c, (meta.width, meta.height)));
+    let (dst_w, dst_h) = meta.turn.size((dst_w, dst_h));
     let mut scaler: Option<SwsContext> = None;
     let mut scaler_cfg = (format::Pixel::None, 0u32, 0u32);
     let rate = settings.sampling();
@@ -296,7 +301,7 @@ fn stream_clip_frames(
             }
             if pts + 0.5 / meta.fps.max(1.0) >= next_sample || pts + 1.0 / meta.fps.max(1.0) >= end
             {
-                let decoded = match settings.crop {
+                let decoded = match crop {
                     Some(crop) => cropper.extract(&decoded, crop)?,
                     None => &decoded,
                 };
@@ -325,6 +330,7 @@ fn stream_clip_frames(
                     .unwrap()
                     .run(decoded, &mut scaled)
                     .map_err(|e| format!("Export scale error: {e}"))?;
+                let mut scaled = meta.turn.upright(scaled);
                 if let Some(corner) = settings.stamp {
                     stamp::draw(&mut scaled, pts.clamp(start, end), corner);
                 }

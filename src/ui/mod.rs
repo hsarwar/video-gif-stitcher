@@ -1329,6 +1329,7 @@ mod tests {
             start_time_sec: 0.0,
             width: 640,
             height: 360,
+            turn: Default::default(),
             fps: 30.0,
             codec_name: "H264".into(),
             time_base: ffmpeg_the_third::Rational::new(1, 30),

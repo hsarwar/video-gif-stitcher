@@ -20,6 +20,14 @@ if (-not (Test-Path (Join-Path $FfmpegDir "include\libavcodec\avcodec.h"))) {
 $env:FFMPEG_DIR = $FfmpegDir
 $env:LIBCLANG_PATH = $LibClangPath
 
+# Robocopy skips unchanged files, which a running copy of the program may have locked.
+function Copy-Ffmpeg([string]$Destination) {
+    robocopy (Join-Path $FfmpegDir "bin") $Destination *.dll ffmpeg.exe /R:1 /W:1 | Out-Null
+    if ($LASTEXITCODE -ge 8) {
+        throw "Could not copy the FFmpeg files to $Destination"
+    }
+}
+
 Push-Location $repoRoot
 try {
     $argsList = @("build")
@@ -32,17 +40,23 @@ try {
     }
 
     $outDir = Join-Path $repoRoot "target\$Profile"
-    Copy-Item -Path (Join-Path $FfmpegDir "bin\*.dll"), (Join-Path $FfmpegDir "bin\ffmpeg.exe") -Destination $outDir -Force
+    Copy-Ffmpeg $outDir
     Write-Host "Copied FFmpeg runtime DLLs to $outDir"
 
     if ($Profile -eq "release") {
         $distDir = Join-Path $repoRoot "dist"
         New-Item -ItemType Directory -Force -Path $distDir | Out-Null
         Copy-Item -Path (Join-Path $outDir "video-gif-stitcher.exe") -Destination $distDir -Force
-        Copy-Item -Path (Join-Path $FfmpegDir "bin\*.dll"), (Join-Path $FfmpegDir "bin\ffmpeg.exe") -Destination $distDir -Force
-        Write-Host "Portable bundle ready in $distDir"
+        Copy-Ffmpeg $distDir
+        Write-Host "Ready to run in $distDir"
+
+        # The public download leaves FFmpeg out. setup.ps1 fetches it.
+        $zip = Join-Path $outDir "video-gif-stitcher-win64.zip"
+        Compress-Archive -Force -DestinationPath $zip -Path (Join-Path $outDir "video-gif-stitcher.exe"), (Join-Path $PSScriptRoot "setup.ps1")
+        Write-Host "Download for others: $zip"
     }
 }
 finally {
     Pop-Location
 }
+exit 0
