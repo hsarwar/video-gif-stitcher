@@ -37,7 +37,7 @@ impl Filmstrip {
                 meta.path.clone(),
                 (120.0 * aspect).clamp(16.0, 320.0) as u32,
                 (PREVIEW_MAX.y * 1.5 * aspect).clamp(32.0, PREVIEW_MAX.x * 1.5) as u32,
-                ctx.clone(),
+                super::repaint(ctx),
             )),
             ..Default::default()
         }

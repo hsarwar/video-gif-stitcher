@@ -1,16 +1,15 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
-use eframe::egui;
 use ffmpeg::software::scaling::{context::Context as SwsContext, flag::Flags as SwsFlags};
 use ffmpeg::util::frame::video::Video as VideoFrame;
 use ffmpeg::{Dictionary, Packet, Rational, codec, filter, format};
 use ffmpeg_the_third as ffmpeg;
 
-use crate::media::{frame_pts_sec, is_eagain, open_video_stream, seek_backward, stamp};
+use crate::media::{Notify, frame_pts_sec, is_eagain, open_video_stream, seek_backward, stamp};
 use crate::state::{ClipRange, Crop, ExportSettings, LoopMode, QualityPreset, Sheet};
 
 /// Every cell of a sheet is held in memory, since all clips play at once.
@@ -67,7 +66,7 @@ impl ExportJob {
         source_path: PathBuf,
         clips: Vec<ClipRange>,
         settings: ExportSettings,
-        ctx: egui::Context,
+        notify: Notify,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -89,8 +88,10 @@ impl ExportJob {
                         clips,
                         settings,
                         &cancel_clone,
-                        &tx,
-                        &ctx,
+                        &|fraction, status| {
+                            let _ = tx.send(ExportEvent::Progress { fraction, status });
+                            notify.call();
+                        },
                     )? {
                         Some((bytes, frames, actual)) => Ok(ExportEvent::Done(Draft {
                             file: Arc::new(file),
@@ -102,7 +103,7 @@ impl ExportJob {
                     }
                 };
                 let _ = tx.send(render().unwrap_or_else(ExportEvent::Error));
-                ctx.request_repaint();
+                notify.call();
             })
             .expect("failed to spawn export thread");
 
@@ -135,18 +136,8 @@ impl Drop for ExportJob {
     }
 }
 
-fn send_progress(
-    tx: &Sender<ExportEvent>,
-    ctx: &egui::Context,
-    fraction: f32,
-    status: impl Into<String>,
-) {
-    let _ = tx.send(ExportEvent::Progress {
-        fraction: fraction.clamp(0.0, 1.0),
-        status: status.into(),
-    });
-    ctx.request_repaint();
-}
+/// Told how far an export is, from 0 to 1, and what it is doing.
+pub type Progress<'a> = &'a dyn Fn(f32, String);
 
 /// Crop in packed RGBA so odd offsets and dimensions are exact even for
 /// subsampled YUV inputs. Both export passes use this same path.
@@ -547,29 +538,15 @@ fn build_paletteuse_graph(
     Ok(graph)
 }
 
-pub fn run_export_headless(
-    source_path: PathBuf,
-    output_path: PathBuf,
-    clips: Vec<ClipRange>,
-    settings: ExportSettings,
-    cancel: &AtomicBool,
-) -> Result<(u64, u64), String> {
-    let (tx, _rx) = mpsc::channel();
-    let ctx = egui::Context::default();
-    match run_export(source_path, output_path, clips, settings, cancel, &tx, &ctx)? {
-        Some((bytes, frames, _)) => Ok((bytes, frames)),
-        None => Err("Export cancelled".to_string()),
-    }
-}
-
-fn run_export(
+/// Render the clips to `output_path`, replacing it only once the GIF is complete.
+/// Returns its bytes, frames and final settings, or `None` when cancelled.
+pub fn run_export(
     source_path: PathBuf,
     output_path: PathBuf,
     mut clips: Vec<ClipRange>,
     settings: ExportSettings,
     cancel: &AtomicBool,
-    tx: &Sender<ExportEvent>,
-    ctx: &egui::Context,
+    progress: Progress,
 ) -> Result<Option<(u64, u64, ExportSettings)>, String> {
     if clips.is_empty() {
         return Err("No clips selected for export".into());
@@ -614,8 +591,7 @@ fn run_export(
             settings.area(meta.width, meta.height),
             (w, h),
             cancel,
-            tx,
-            ctx,
+            progress,
             attempt,
         )?
         else {
@@ -629,7 +605,7 @@ fn run_export(
             // Only replace the destination once the complete file meets the cap.
             std::fs::rename(&temp.0, &output_path)
                 .map_err(|e| format!("Failed to save '{}': {e}", output_path.display()))?;
-            send_progress(tx, ctx, 1.0, "Export complete!");
+            progress(1.0, "Export complete!".into());
             return Ok(Some((bytes, frames, actual)));
         }
         let next = smaller_settings(actual, w, limit as f64 / bytes as f64);
@@ -682,6 +658,10 @@ impl Drop for TempGif {
     }
 }
 
+/// Supplies every output frame in order. False means the export was cancelled.
+type Feed<'a> =
+    &'a dyn Fn(&mut dyn FnMut(VideoFrame, u64) -> Result<(), String>) -> Result<bool, String>;
+
 fn encode_attempt(
     source_path: &PathBuf,
     tmp_path: &PathBuf,
@@ -690,14 +670,12 @@ fn encode_attempt(
     area: Crop,
     (dst_w, dst_h): (u32, u32),
     cancel: &AtomicBool,
-    tx: &Sender<ExportEvent>,
-    ctx: &egui::Context,
+    progress: Progress,
     attempt: u32,
 ) -> Result<Option<u64>, String> {
-    let rate = settings.sampling();
-    let fps = rate.fps;
-    let est_base_frames = settings.forward_frames(clips);
-    let est_encode_frames = settings.loop_mode.output_frames(est_base_frames);
+    let fps = settings.sampling().fps;
+    let forward_frames = settings.forward_frames(clips);
+    let total_frames = settings.loop_mode.output_frames(forward_frames);
     let prefix = if attempt > 1 {
         format!(
             "Retry {} · {dst_w}×{dst_h} · {fps} fps · {}  |  ",
@@ -707,16 +685,13 @@ fn encode_attempt(
     } else {
         String::new()
     };
+    let report = |fraction: f32, status: String| progress(fraction, format!("{prefix}{status}"));
+
     let cells = match settings.sheet {
         Some(sheet) => {
             let decoded =
                 SheetCells::decode(source_path, clips, sheet, area, settings, cancel, |i| {
-                    send_progress(
-                        tx,
-                        ctx,
-                        0.02,
-                        format!("{prefix}Reading clip {} / {}...", i + 1, clips.len()),
-                    );
+                    report(0.02, format!("Reading clip {} / {}...", i + 1, clips.len()));
                 })?;
             let Some(cells) = decoded else {
                 return Ok(None);
@@ -738,7 +713,7 @@ fn encode_attempt(
                 on_frame,
             );
         };
-        for i in 0..est_base_frames {
+        for i in 0..forward_frames {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(false);
             }
@@ -746,254 +721,273 @@ fn encode_attempt(
         }
         Ok(true)
     };
-    // --- PASS 1: Generate optimal global palette (streaming, constant RAM) ---
-    send_progress(
-        tx,
-        ctx,
-        0.02,
-        "Pass 1/2: Analyzing frames & building GIF palette...",
-    );
-    let mut pal_graph = build_palette_graph(dst_w, dst_h, fps, settings)?;
 
-    let mut pass1_count = 0u64;
-    let ok = feed(&mut |mut frame, idx| {
+    let graph = build_palette_graph(dst_w, dst_h, fps, settings)?;
+    let Some(palette) = make_palette(graph, &feed, forward_frames, &report)? else {
+        return Ok(None);
+    };
+
+    report(0.46, "Pass 2/2: Opening GIF encoder...".into());
+    let mut writer = GifWriter::open(tmp_path, (dst_w, dst_h), settings, &palette, total_frames)?;
+    let mut encode = |frame| {
+        writer.push(frame)?;
+        if writer.frames % 4 == 0 {
+            let done = (writer.frames as f32 / total_frames as f32).min(1.0);
+            report(
+                0.46 + 0.50 * done,
+                format!(
+                    "Pass 2/2: Encoding GIF ({} / ~{total_frames} frames)...",
+                    writer.frames
+                ),
+            );
+        }
+        Ok::<_, String>(())
+    };
+    let keep_reverse = settings.loop_mode == LoopMode::PingPong;
+    let mut reverse_cache: Vec<VideoFrame> = Vec::new();
+    let complete = feed(&mut |frame, _| {
+        if keep_reverse {
+            reverse_cache.push(clone_frame_ref(&frame)?);
+        }
+        encode(frame)
+    })?;
+    if !complete {
+        return Ok(None);
+    }
+    // Reverse leg for seamless Ping-Pong loop (skip duplicate endpoints).
+    if reverse_cache.len() > 2 {
+        for frame in reverse_cache.into_iter().skip(1).rev().skip(1) {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            encode(frame)?;
+        }
+    }
+    writer.finish().map(Some)
+}
+
+/// Pass 1: one palette for the whole GIF, streamed so memory stays constant.
+fn make_palette(
+    mut graph: filter::Graph,
+    feed: Feed,
+    total: u64,
+    report: Progress,
+) -> Result<Option<VideoFrame>, String> {
+    report(
+        0.02,
+        "Pass 1/2: Analyzing frames & building GIF palette...".into(),
+    );
+    let complete = feed(&mut |mut frame, idx| {
         frame.set_pts(Some(idx as i64));
-        let mut pal_in = pal_graph.get("in").ok_or("Missing palette input")?;
-        pal_in
+        graph
+            .get("in")
+            .ok_or("Missing palette input")?
             .source()
             .add(&frame)
             .map_err(|e| format!("Palette feed error: {e}"))?;
-        pass1_count = idx + 1;
+        let count = idx + 1;
         if idx % 5 == 0 {
-            let frac = 0.02 + 0.42 * (pass1_count as f32 / est_base_frames as f32).min(1.0);
-            send_progress(
-                tx,
-                ctx,
-                frac,
-                format!(
-                    "{prefix}Pass 1/2: Building palette ({pass1_count} / ~{est_base_frames} frames)..."
-                ),
+            report(
+                0.02 + 0.42 * (count as f32 / total as f32).min(1.0),
+                format!("Pass 1/2: Building palette ({count} / ~{total} frames)..."),
             );
         }
         Ok(())
     })?;
-    if !ok {
+    if !complete {
         return Ok(None);
     }
-
-    pal_graph
+    graph
         .get("in")
         .ok_or("Missing palette input")?
         .source()
         .flush()
         .map_err(|e| format!("Palette flush error: {e}"))?;
-    let mut palette_frame = VideoFrame::empty();
-    pal_graph
+    let mut palette = VideoFrame::empty();
+    graph
         .get("out")
         .ok_or("Missing palette output")?
         .sink()
-        .frame(&mut palette_frame)
+        .frame(&mut palette)
         .map_err(|e| format!("Failed to extract generated palette: {e}"))?;
-    palette_frame.set_pts(Some(0));
+    palette.set_pts(Some(0));
+    Ok(Some(palette))
+}
 
-    // --- PASS 2: Encode stitched GIF frames using generated palette ---
-    send_progress(tx, ctx, 0.46, "Pass 2/2: Opening GIF encoder...");
-    let mut use_graph = build_paletteuse_graph(dst_w, dst_h, fps, settings)?;
-    use_graph
-        .get("palette")
-        .ok_or("Missing palette buffer")?
-        .source()
-        .add(&palette_frame)
-        .map_err(|e| format!("Failed to load palette into filtergraph: {e}"))?;
-    use_graph
-        .get("palette")
-        .ok_or("Missing palette buffer")?
-        .source()
-        .flush()
-        .map_err(|e| format!("Failed to finalize palette buffer: {e}"))?;
+/// Pass 2: maps frames onto the palette and writes them to a GIF file.
+struct GifWriter {
+    graph: filter::Graph,
+    encoder: ffmpeg::encoder::Video,
+    output: format::context::Output,
+    stream_index: usize,
+    encoder_tb: Rational,
+    stream_tb: Rational,
+    frames: u64,
+}
 
-    let gif_codec = ffmpeg::encoder::find(codec::Id::GIF)
-        .ok_or_else(|| "FFmpeg GIF encoder not available".to_string())?;
+impl GifWriter {
+    fn open(
+        path: &PathBuf,
+        (width, height): (u32, u32),
+        settings: ExportSettings,
+        palette: &VideoFrame,
+        total_frames: u64,
+    ) -> Result<Self, String> {
+        let fps = settings.sampling().fps;
+        let mut graph = build_paletteuse_graph(width, height, fps, settings)?;
+        graph
+            .get("palette")
+            .ok_or("Missing palette buffer")?
+            .source()
+            .add(palette)
+            .map_err(|e| format!("Failed to load palette into filtergraph: {e}"))?;
+        graph
+            .get("palette")
+            .ok_or("Missing palette buffer")?
+            .source()
+            .flush()
+            .map_err(|e| format!("Failed to finalize palette buffer: {e}"))?;
 
-    let mut octx = format::output(tmp_path)
-        .map_err(|e| format!("Could not create temp output '{}': {e}", tmp_path.display()))?;
+        let gif_codec =
+            ffmpeg::encoder::find(codec::Id::GIF).ok_or("FFmpeg GIF encoder not available")?;
+        let mut output = format::output(path)
+            .map_err(|e| format!("Could not create temp output '{}': {e}", path.display()))?;
+        let encoder_tb = Rational::new(1, fps as i32);
+        let frame_rate = Rational::new(fps as i32, 1);
+        let mut context = codec::context::Context::new_with_codec(gif_codec)
+            .encoder()
+            .video()
+            .map_err(|e| format!("Failed to create GIF video encoder: {e}"))?;
+        context.set_width(width);
+        context.set_height(height);
+        context.set_format(format::Pixel::PAL8);
+        context.set_time_base(encoder_tb);
+        context.set_frame_rate(Some(frame_rate));
+        let encoder = context
+            .open()
+            .map_err(|e| format!("Failed to open GIF encoder: {e}"))?;
 
-    let mut enc_ctx = codec::context::Context::new_with_codec(gif_codec)
-        .encoder()
-        .video()
-        .map_err(|e| format!("Failed to create GIF video encoder: {e}"))?;
-    enc_ctx.set_width(dst_w);
-    enc_ctx.set_height(dst_h);
-    enc_ctx.set_format(format::Pixel::PAL8);
-    enc_ctx.set_time_base(Rational::new(1, fps as i32));
-    enc_ctx.set_frame_rate(Some(Rational::new(fps as i32, 1)));
-
-    let mut encoder = enc_ctx
-        .open()
-        .map_err(|e| format!("Failed to open GIF encoder: {e}"))?;
-
-    let mut out_stream = octx
-        .add_stream(gif_codec)
-        .map_err(|e| format!("Failed to add GIF output stream: {e}"))?;
-    out_stream.set_time_base(Rational::new(1, fps as i32));
-    out_stream.set_avg_frame_rate(Rational::new(fps as i32, 1));
-    unsafe {
-        let rc = ffmpeg::ffi::avcodec_parameters_from_context(
-            (*out_stream.as_mut_ptr()).codecpar,
-            encoder.as_ptr(),
-        );
-        if rc < 0 {
-            return Err("Failed to copy GIF encoder parameters to output stream".to_string());
+        let mut stream = output
+            .add_stream(gif_codec)
+            .map_err(|e| format!("Failed to add GIF output stream: {e}"))?;
+        stream.set_time_base(encoder_tb);
+        stream.set_avg_frame_rate(frame_rate);
+        unsafe {
+            let rc = ffmpeg::ffi::avcodec_parameters_from_context(
+                (*stream.as_mut_ptr()).codecpar,
+                encoder.as_ptr(),
+            );
+            if rc < 0 {
+                return Err("Failed to copy GIF encoder parameters to output stream".into());
+            }
         }
-    }
-    let out_stream_idx = out_stream.index();
+        let stream_index = stream.index();
 
-    // FFmpeg GIF muxer: loop=0 means infinite loop, loop=-1 means play once.
-    let mut mux_opts = Dictionary::new();
-    match settings.loop_mode {
-        LoopMode::Forever | LoopMode::PingPong => mux_opts.set("loop", "0"),
-        LoopMode::Once => mux_opts.set("loop", "-1"),
-    }
-    // GIF stores delays in centiseconds. Supply the last delay explicitly,
-    // including single-frame clips, for which there is no previous delay.
-    let ticks = |n: u64| (n * 100 + fps as u64 / 2) / fps as u64;
-    let final_delay = ticks(est_encode_frames) - ticks(est_encode_frames - 1);
-    mux_opts.set("final_delay", &final_delay.to_string());
-    octx.write_header_with(mux_opts)
-        .map_err(|e| format!("Failed to write GIF header: {e}"))?;
-
-    let out_tb = octx.stream(out_stream_idx).unwrap().time_base();
-    let enc_tb = Rational::new(1, fps as i32);
-
-    let mut packet = Packet::empty();
-    let mut drain_encoder = |enc: &mut ffmpeg::encoder::Video,
-                             octx: &mut format::context::Output|
-     -> Result<(), String> {
-        while enc.receive_packet(&mut packet).is_ok() {
-            packet.set_stream(out_stream_idx);
-            packet.rescale_ts(enc_tb, out_tb);
-            packet
-                .write_interleaved(octx)
-                .map_err(|e| format!("Failed writing GIF packet: {e}"))?;
+        // FFmpeg GIF muxer: loop=0 means infinite loop, loop=-1 means play once.
+        let mut options = Dictionary::new();
+        match settings.loop_mode {
+            LoopMode::Forever | LoopMode::PingPong => options.set("loop", "0"),
+            LoopMode::Once => options.set("loop", "-1"),
         }
-        Ok(())
-    };
+        // GIF stores delays in centiseconds. Supply the last delay explicitly,
+        // including single-frame clips, for which there is no previous delay.
+        let ticks = |n: u64| (n * 100 + fps as u64 / 2) / fps as u64;
+        let final_delay = ticks(total_frames) - ticks(total_frames - 1);
+        options.set("final_delay", &final_delay.to_string());
+        output
+            .write_header_with(options)
+            .map_err(|e| format!("Failed to write GIF header: {e}"))?;
+        let stream_tb = output
+            .stream(stream_index)
+            .ok_or("Missing GIF stream")?
+            .time_base();
+        Ok(Self {
+            graph,
+            encoder,
+            output,
+            stream_index,
+            encoder_tb,
+            stream_tb,
+            frames: 0,
+        })
+    }
 
-    let mut encoded_frames = 0u64;
-    let mut reverse_cache: Vec<VideoFrame> = Vec::new();
-    let keep_reverse = settings.loop_mode == LoopMode::PingPong;
-
-    let mut push_and_encode = |mut frame: VideoFrame,
-                               use_graph: &mut filter::Graph,
-                               encoder: &mut ffmpeg::encoder::Video,
-                               octx: &mut format::context::Output,
-                               encoded_frames: &mut u64|
-     -> Result<(), String> {
-        frame.set_pts(Some(*encoded_frames as i64));
-        use_graph
+    fn push(&mut self, mut frame: VideoFrame) -> Result<(), String> {
+        frame.set_pts(Some(self.frames as i64));
+        self.graph
             .get("video")
             .ok_or("Missing video buffer")?
             .source()
             .add(&frame)
             .map_err(|e| format!("paletteuse input error: {e}"))?;
+        self.encode_ready_frames()
+    }
 
+    fn encode_ready_frames(&mut self) -> Result<(), String> {
         let mut pal8 = VideoFrame::empty();
-        while use_graph
+        while self
+            .graph
             .get("out")
             .ok_or("Missing filter output")?
             .sink()
             .frame(&mut pal8)
             .is_ok()
         {
-            pal8.set_pts(Some(*encoded_frames as i64));
-            encoder
+            pal8.set_pts(Some(self.frames as i64));
+            self.encoder
                 .send_frame(&pal8)
                 .map_err(|e| format!("GIF encode frame error: {e}"))?;
-            drain_encoder(encoder, octx)?;
-            *encoded_frames += 1;
-            if *encoded_frames % 4 == 0 {
-                let frac =
-                    0.46 + 0.50 * (*encoded_frames as f32 / est_encode_frames as f32).min(1.0);
-                send_progress(
-                    tx,
-                    ctx,
-                    frac,
-                    format!(
-                        "{prefix}Pass 2/2: Encoding GIF ({encoded_frames} / ~{est_encode_frames} frames)..."
-                    ),
-                );
-            }
+            self.write_packets()?;
+            self.frames += 1;
         }
         Ok(())
-    };
+    }
 
-    let ok = feed(&mut |frame, _| {
-        if keep_reverse {
-            reverse_cache.push(clone_frame_ref(&frame)?);
+    fn write_packets(&mut self) -> Result<(), String> {
+        let mut packet = Packet::empty();
+        while self.encoder.receive_packet(&mut packet).is_ok() {
+            packet.set_stream(self.stream_index);
+            packet.rescale_ts(self.encoder_tb, self.stream_tb);
+            packet
+                .write_interleaved(&mut self.output)
+                .map_err(|e| format!("Failed writing GIF packet: {e}"))?;
         }
-        push_and_encode(
-            frame,
-            &mut use_graph,
-            &mut encoder,
-            &mut octx,
-            &mut encoded_frames,
-        )
-    })?;
-    if !ok {
-        return Ok(None);
+        Ok(())
     }
 
-    // Reverse leg for seamless Ping-Pong loop (skip duplicate endpoints).
-    if keep_reverse && reverse_cache.len() > 2 {
-        for frame in reverse_cache.into_iter().skip(1).rev().skip(1) {
-            if cancel.load(Ordering::Relaxed) {
-                return Ok(None);
-            }
-            push_and_encode(
-                frame,
-                &mut use_graph,
-                &mut encoder,
-                &mut octx,
-                &mut encoded_frames,
-            )?;
+    /// Flush everything still buffered. Returns the number of frames written.
+    fn finish(mut self) -> Result<u64, String> {
+        if let Some(mut video) = self.graph.get("video") {
+            let _ = video.source().flush();
         }
+        self.encode_ready_frames()?;
+        self.encoder
+            .send_eof()
+            .map_err(|e| format!("GIF encoder EOF error: {e}"))?;
+        self.write_packets()?;
+        self.output
+            .write_trailer()
+            .map_err(|e| format!("Failed to write GIF trailer: {e}"))?;
+        Ok(self.frames)
     }
-
-    // Flush filtergraph & encoder.
-    if let Some(mut c) = use_graph.get("video") {
-        let _ = c.source().flush();
-    }
-    let mut pal8 = VideoFrame::empty();
-    while use_graph
-        .get("out")
-        .ok_or("Missing filter output")?
-        .sink()
-        .frame(&mut pal8)
-        .is_ok()
-    {
-        pal8.set_pts(Some(encoded_frames as i64));
-        encoder
-            .send_frame(&pal8)
-            .map_err(|e| format!("GIF encode flush frame error: {e}"))?;
-        drain_encoder(&mut encoder, &mut octx)?;
-        encoded_frames += 1;
-    }
-
-    encoder
-        .send_eof()
-        .map_err(|e| format!("GIF encoder EOF error: {e}"))?;
-    drain_encoder(&mut encoder, &mut octx)?;
-
-    octx.write_trailer()
-        .map_err(|e| format!("Failed to write GIF trailer: {e}"))?;
-    drop(octx);
-
-    Ok(Some(encoded_frames))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn export_to(
+        path: &PathBuf,
+        out: &PathBuf,
+        clips: &[ClipRange],
+        settings: ExportSettings,
+        cancel: &AtomicBool,
+    ) -> (u64, u64) {
+        let (path, out) = (path.clone(), out.clone());
+        let done = run_export(path, out, clips.to_vec(), settings, cancel, &|_, _| {});
+        let (bytes, frames, _) = done.unwrap().expect("not cancelled");
+        (bytes, frames)
+    }
 
     #[test]
     #[ignore = "Set VGS_TEST_VIDEO to a 12s, 30 fps test pattern"]
@@ -1012,15 +1006,13 @@ mod tests {
             ..Default::default()
         };
         let out = std::env::temp_dir().join(format!("vgs-budget-{}.gif", std::process::id()));
-        let (tx, _rx) = mpsc::channel();
         let (bytes, frames, actual) = run_export(
             path,
             out.clone(),
             clips,
             settings,
             &AtomicBool::new(false),
-            &tx,
-            &egui::Context::default(),
+            &|_, _| {},
         )
         .unwrap()
         .unwrap();
@@ -1065,8 +1057,6 @@ mod tests {
             ..Default::default()
         };
         let cancel = AtomicBool::new(false);
-        let (tx, _rx) = mpsc::channel();
-        let ctx = egui::Context::default();
         let export = |s| {
             run_export(
                 path.clone(),
@@ -1074,8 +1064,7 @@ mod tests {
                 clips.clone(),
                 s,
                 &cancel,
-                &tx,
-                &ctx,
+                &|_, _| {},
             )
         };
         let (bytes, frames, actual) = export(s).unwrap().unwrap();
@@ -1137,8 +1126,7 @@ mod tests {
             PathBuf::from,
         );
         let cancel = AtomicBool::new(false);
-        let export =
-            |s| run_export_headless(path.clone(), out.clone(), clips.clone(), s, &cancel).unwrap();
+        let export = |s| export_to(&path, &out, &clips, s, &cancel);
         // 0.5s at 15 fps rounds to 8 frames for every cell.
         assert_eq!(export(settings).1, 8);
         let (w, h) = settings.resolved_dims(640, 360);
@@ -1211,8 +1199,7 @@ mod tests {
                 ..Default::default()
             };
             let cancel = AtomicBool::new(false);
-            run_export_headless(path.clone(), out.clone(), clips.clone(), settings, &cancel)
-                .unwrap();
+            export_to(&path, &out, &clips, settings, &cancel);
             image::open(out).unwrap().to_rgba8()
         };
         let plain = first(None);
@@ -1286,14 +1273,7 @@ mod tests {
             };
             let out =
                 std::env::temp_dir().join(format!("vgs-test-{}-{fps}.gif", std::process::id()));
-            let (bytes, frames) = run_export_headless(
-                path.clone(),
-                out.clone(),
-                clips.clone(),
-                settings,
-                &AtomicBool::new(false),
-            )
-            .unwrap();
+            let (bytes, frames) = export_to(&path, &out, &clips, settings, &AtomicBool::new(false));
             assert!(bytes > 0);
             assert_eq!(frames, expected);
             let data = std::fs::read(&out).unwrap();

@@ -23,12 +23,18 @@ use eframe::egui::{
 use crate::media::decoder::{DecoderEvent, VideoEngine};
 use crate::media::exporter::{ExportEvent, ExportJob};
 use crate::media::video::Format;
-use crate::media::{VideoMeta, init_ffmpeg};
+use crate::media::{Notify, VideoMeta, init_ffmpeg};
 use crate::state::{
     CLIP_COLORS, Clip, ClipRange, ExportSettings, LoopMode, MIN_CLIP, PreviewMode, Sampling, Sheet,
     adjusted_range, clip_at, edit_time, fmt_time, map_gif_time_to_source, parse_time_input,
     step_length, total_clip_duration, uniform_ranges, with_alpha,
 };
+
+/// Redraw the window whenever a worker thread has news.
+fn repaint(ctx: &egui::Context) -> Notify {
+    let ctx = ctx.clone();
+    Notify::new(move || ctx.request_repaint())
+}
 
 enum ExportStage {
     Configure,
@@ -103,6 +109,39 @@ pub struct StitcherApp {
     fatal_error: Option<String>,
 }
 
+/// Stands in for the GIF until one has been created.
+fn show_unfinished(ui: &mut egui::Ui, stage: &ExportStage, height: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, 5.0, ui.visuals().extreme_bg_color);
+    let (label, color) = match stage {
+        ExportStage::Rendering { status, .. } => (status.as_str(), ui.visuals().text_color()),
+        ExportStage::Error(_) => ("Could not create GIF", ui.visuals().error_fg_color),
+        _ => (
+            "Create a GIF to preview it here",
+            ui.visuals().weak_text_color(),
+        ),
+    };
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(15.0),
+        color,
+    );
+    ui.allocate_ui(Vec2::new(ui.available_width(), 48.0), |ui| match stage {
+        ExportStage::Rendering { fraction, .. } => {
+            ui.add(egui::ProgressBar::new(*fraction).show_percentage());
+        }
+        ExportStage::Error(e) => {
+            ui.colored_label(ui.visuals().error_fg_color, e);
+        }
+        _ => {
+            ui.weak("You can review the animation and file size before saving.");
+        }
+    });
+}
+
 impl StitcherApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let mut app = Self::from_context(&cc.egui_ctx);
@@ -120,7 +159,7 @@ impl StitcherApp {
             });
         }
         let fatal_error = init_ffmpeg().err();
-        let engine = VideoEngine::new(ctx.clone());
+        let engine = VideoEngine::new(repaint(ctx));
 
         Self {
             engine,
@@ -604,7 +643,7 @@ impl StitcherApp {
             meta.path.clone(),
             self.clip_ranges(),
             self.settings,
-            ctx.clone(),
+            repaint(ctx),
         ));
     }
 
@@ -845,10 +884,14 @@ impl StitcherApp {
     }
 
     fn render_stage(&mut self, ui: &mut egui::Ui) {
-        let total_gif = total_clip_duration(&self.clips);
-        let duration = self.meta.as_ref().map(|m| m.duration).unwrap_or(0.0);
-        let visuals = ui.visuals().clone();
+        self.stage_header(ui);
+        ui.separator();
+        self.stage_preview(ui);
+        ui.separator();
+        self.transport_bar(ui);
+    }
 
+    fn stage_header(&mut self, ui: &mut egui::Ui) {
         let active_match = if self.mode == PreviewMode::Gif {
             map_gif_time_to_source(&self.clips, self.gif_time).map(|(i, c, _)| (i, c.clone()))
         } else {
@@ -856,7 +899,6 @@ impl StitcherApp {
                 .map(|i| (i, self.clips[i].clone()))
         };
 
-        // Stage header
         ui.horizontal(|ui| {
             let mut mode = self.mode;
             if ui
@@ -883,7 +925,7 @@ impl StitcherApp {
                     ui.weak(format!("{} clips", self.clips.len()));
                 } else if let Some(in_t) = self.pending_in {
                     ui.colored_label(
-                        visuals.warn_fg_color,
+                        ui.visuals().warn_fg_color,
                         format!("Start at {}", fmt_time(in_t)),
                     );
                 } else if let Some((idx, ref clip)) = active_match {
@@ -893,9 +935,12 @@ impl StitcherApp {
                 }
             });
         });
-        ui.separator();
+    }
 
-        // Preview area (reserves space at bottom for transport bar)
+    /// The video itself. Leaves space below for the transport bar.
+    fn stage_preview(&mut self, ui: &mut egui::Ui) {
+        let total_gif = total_clip_duration(&self.clips);
+        let visuals = ui.visuals().clone();
         let avail = ui.available_size();
         let preview_h = (avail.y - 48.0).max(120.0);
         let (area_rect, area_resp) =
@@ -956,10 +1001,13 @@ impl StitcherApp {
                 visuals.text_color(),
             );
         }
+    }
 
-        ui.separator();
-
-        // Transport bar
+    fn transport_bar(&mut self, ui: &mut egui::Ui) {
+        let total_gif = total_clip_duration(&self.clips);
+        let duration = self.meta.as_ref().map_or(0.0, |m| m.duration);
+        // Leave room for the cut buttons in a small window.
+        let narrow = ui.available_width() < 640.0;
         ui.horizontal(|ui| {
             let has_video = self.meta.is_some();
             if icons::button(ui, has_video, Icon::Previous, "Previous frame (Left arrow)").clicked()
@@ -983,79 +1031,77 @@ impl StitcherApp {
             } else {
                 format!("{} / {}", fmt_time(self.current_time), fmt_time(duration))
             };
-            // Leave room for the cut buttons in a small window.
             let short = timecode.split(" / ").next().unwrap_or_default().to_owned();
-            let narrow = avail.x < 640.0;
             ui.monospace(if narrow { &short } else { &timecode })
                 .on_hover_text(&timecode);
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let active = clip_at(&self.clips, self.current_time, self.selected_clip_id);
-                if Self::auto_cut_in_bar(ui.ctx()) {
-                    self.auto_cut_controls(ui);
-                    ui.separator();
-                }
-                let length = self.cut_length;
-                for (delta, tip) in [
-                    (
-                        length,
-                        "Start a clip here or extend the current clip. Hold to repeat.",
-                    ),
-                    (
-                        -length,
-                        "Trim the current clip from its end. Minimum length is 0.2s.",
-                    ),
-                ] {
-                    let extend = delta > 0.0;
-                    let sign = if extend { "+" } else { "−" };
-                    let response = icons::scissor_button(
-                        ui,
-                        has_video && (extend || active.is_some()),
-                        extend,
-                        icons::Badge::Length,
-                        &format!("{sign}{length}s"),
-                    )
-                    .on_hover_text(tip);
-                    let now = Instant::now();
-                    let held = self.held_adjustment.filter(|(d, _)| *d == delta);
-                    if response.is_pointer_button_down_on() {
-                        if held.is_none_or(|(_, next)| now >= next) {
-                            self.adjust_clip_end(delta);
-                            ui.ctx().request_repaint();
-                            let delay = if held.is_some() { 180 } else { 450 };
-                            self.held_adjustment =
-                                Some((delta, now + Duration::from_millis(delay)));
-                        }
-                        ui.ctx().request_repaint_after(Duration::from_millis(40));
-                    } else if held.is_some() {
-                        self.held_adjustment = None;
-                    } else if response.clicked() {
-                        self.adjust_clip_end(delta);
-                        ui.ctx().request_repaint();
-                    }
-                }
-                match icons::stepper(ui, "cut length") {
-                    0 => {}
-                    dir => self.cut_length = step_length(length, dir > 0).min(MAX_CUT_LENGTH),
-                }
-                if let Some(typed) = settings::edit_box(ui, "cut_length", length.to_string(), 34.0)
-                    .and_then(|text| parse_time_input(&text))
-                {
-                    self.cut_length =
-                        (typed.clamp(MIN_CLIP, MAX_CUT_LENGTH) * 1000.0).round() / 1000.0;
-                }
-                ui.separator();
-
-                if icons::cut_button(ui, has_video && self.pending_in.is_some(), false, false)
-                    .clicked()
-                {
-                    self.mark_out();
-                }
-                if icons::cut_button(ui, has_video, true, self.pending_in.is_some()).clicked() {
-                    self.mark_in();
-                }
+                self.cut_controls(ui, has_video);
             });
         });
+    }
+
+    fn cut_controls(&mut self, ui: &mut egui::Ui, has_video: bool) {
+        let active = clip_at(&self.clips, self.current_time, self.selected_clip_id);
+        if Self::auto_cut_in_bar(ui.ctx()) {
+            self.auto_cut_controls(ui);
+            ui.separator();
+        }
+        let length = self.cut_length;
+        for (delta, tip) in [
+            (
+                length,
+                "Start a clip here or extend the current clip. Hold to repeat.",
+            ),
+            (
+                -length,
+                "Trim the current clip from its end. Minimum length is 0.2s.",
+            ),
+        ] {
+            let extend = delta > 0.0;
+            let sign = if extend { "+" } else { "−" };
+            let response = icons::scissor_button(
+                ui,
+                has_video && (extend || active.is_some()),
+                extend,
+                icons::Badge::Length,
+                &format!("{sign}{length}s"),
+            )
+            .on_hover_text(tip);
+            let now = Instant::now();
+            let held = self.held_adjustment.filter(|(d, _)| *d == delta);
+            if response.is_pointer_button_down_on() {
+                if held.is_none_or(|(_, next)| now >= next) {
+                    self.adjust_clip_end(delta);
+                    ui.ctx().request_repaint();
+                    let delay = if held.is_some() { 180 } else { 450 };
+                    self.held_adjustment = Some((delta, now + Duration::from_millis(delay)));
+                }
+                ui.ctx().request_repaint_after(Duration::from_millis(40));
+            } else if held.is_some() {
+                self.held_adjustment = None;
+            } else if response.clicked() {
+                self.adjust_clip_end(delta);
+                ui.ctx().request_repaint();
+            }
+        }
+        match icons::stepper(ui, "cut length") {
+            0 => {}
+            dir => self.cut_length = step_length(length, dir > 0).min(MAX_CUT_LENGTH),
+        }
+        if let Some(typed) = settings::edit_box(ui, "cut_length", length.to_string(), 34.0)
+            .and_then(|text| parse_time_input(&text))
+        {
+            self.cut_length = (typed.clamp(MIN_CLIP, MAX_CUT_LENGTH) * 1000.0).round() / 1000.0;
+        }
+        ui.separator();
+
+        if icons::cut_button(ui, has_video && self.pending_in.is_some(), false, false).clicked() {
+            self.mark_out();
+        }
+        if icons::cut_button(ui, has_video, true, self.pending_in.is_some()).clicked() {
+            self.mark_in();
+        }
     }
 
     fn render_export_modal(&mut self, ctx: &egui::Context) {
@@ -1111,44 +1157,7 @@ impl StitcherApp {
                     let dimensions = review.draft.actual.resolved_dims(source.0, source.1);
                     review.show(ui, dimensions, height);
                 }
-                _ => {
-                    let (rect, _) = ui.allocate_exact_size(
-                        Vec2::new(ui.available_width(), height),
-                        Sense::hover(),
-                    );
-                    ui.painter()
-                        .rect_filled(rect, 5.0, ui.visuals().extreme_bg_color);
-                    let (label, color) = match &stage {
-                        ExportStage::Rendering { status, .. } => {
-                            (status.as_str(), ui.visuals().text_color())
-                        }
-                        ExportStage::Error(_) => {
-                            ("Could not create GIF", ui.visuals().error_fg_color)
-                        }
-                        _ => (
-                            "Create a GIF to preview it here",
-                            ui.visuals().weak_text_color(),
-                        ),
-                    };
-                    ui.painter().text(
-                        rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        label,
-                        egui::FontId::proportional(15.0),
-                        color,
-                    );
-                    ui.allocate_ui(Vec2::new(ui.available_width(), 48.0), |ui| match &stage {
-                        ExportStage::Rendering { fraction, .. } => {
-                            ui.add(egui::ProgressBar::new(*fraction).show_percentage());
-                        }
-                        ExportStage::Error(e) => {
-                            ui.colored_label(ui.visuals().error_fg_color, e);
-                        }
-                        _ => {
-                            ui.weak("You can review the animation and file size before saving.");
-                        }
-                    });
-                }
+                _ => show_unfinished(ui, &stage, height),
             }
             ui.separator();
             ui.horizontal(|ui| {

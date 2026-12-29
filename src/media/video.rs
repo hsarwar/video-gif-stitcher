@@ -156,6 +156,11 @@ fn command(
     Ok(cmd)
 }
 
+pub fn has_audio(source: &Path) -> Result<bool, String> {
+    let input = ffmpeg::format::input(source).map_err(|e| e.to_string())?;
+    Ok(input.streams().best(ffmpeg::media::Type::Audio).is_some())
+}
+
 pub struct Job {
     child: Child,
     log: std::fs::File,

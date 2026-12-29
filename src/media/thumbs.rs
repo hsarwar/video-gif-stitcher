@@ -5,12 +5,11 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
-use eframe::egui;
 use ffmpeg::util::frame::video::Video as VideoFrame;
 use ffmpeg_the_third as ffmpeg;
 
 use super::decoder::OpenSession;
-use super::frame_pts_sec;
+use super::{Notify, frame_pts_sec};
 
 /// Source position in microseconds. Identifies a cached frame.
 pub type Key = u64;
@@ -77,13 +76,13 @@ pub struct ThumbWorker {
 }
 
 impl ThumbWorker {
-    pub fn new(path: PathBuf, strip_w: u32, hover_w: u32, ctx: egui::Context) -> Self {
+    pub fn new(path: PathBuf, strip_w: u32, hover_w: u32, notify: Notify) -> Self {
         let shared = Arc::new(Shared::default());
         let (tx, rx) = mpsc::channel();
         let worker = Arc::clone(&shared);
         let _ = thread::Builder::new()
             .name("thumb-worker".into())
-            .spawn(move || run(path, [strip_w, hover_w], &worker, &tx, &ctx));
+            .spawn(move || run(path, [strip_w, hover_w], &worker, &tx, &notify));
         Self { shared, rx }
     }
 
@@ -114,7 +113,7 @@ fn run(
     [strip_w, hover_w]: [u32; 2],
     shared: &Shared,
     tx: &Sender<Thumb>,
-    ctx: &egui::Context,
+    notify: &Notify,
 ) {
     let Ok(mut s) = OpenSession::open(&path) else {
         return;
@@ -179,7 +178,7 @@ fn run(
         if tx.send(thumb).is_err() {
             return;
         }
-        ctx.request_repaint();
+        notify.call();
     }
 }
 
@@ -193,7 +192,7 @@ mod tests {
     fn samples_distinct_frames_in_any_order() {
         crate::media::init_ffmpeg().unwrap();
         let path = PathBuf::from(std::env::var_os("VGS_TEST_VIDEO").unwrap());
-        let worker = ThumbWorker::new(path, 160, 480, egui::Context::default());
+        let worker = ThumbWorker::new(path, 160, 480, Notify::new(|| {}));
         let recv = || worker.rx.recv_timeout(Duration::from_secs(10)).unwrap();
         // Coarse, then adjacent frames, then backwards, then the exact end.
         let keys = [0.25, 6.0, 6.0 + 1.0 / 30.0, 6.0 + 2.0 / 30.0, 1.0, 12.0].map(key);

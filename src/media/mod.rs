@@ -50,6 +50,21 @@ pub struct DecodedFrame {
     pub seek_gen: u64,
 }
 
+/// Called by a worker thread whenever it has news, so the engine does not need
+/// to know what is listening.
+#[derive(Clone)]
+pub struct Notify(std::sync::Arc<dyn Fn() + Send + Sync>);
+
+impl Notify {
+    pub fn new(f: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(f))
+    }
+
+    pub fn call(&self) {
+        (self.0)();
+    }
+}
+
 pub fn is_eagain(err: &ffmpeg::Error) -> bool {
     // On Windows MSVC (and Linux), POSIX EAGAIN is 11.
     const EAGAIN: i32 = 11;

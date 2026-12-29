@@ -1,3 +1,6 @@
+mod cli;
+mod commands;
+mod mcp;
 mod media;
 mod state;
 mod ui;
@@ -109,13 +112,15 @@ fn run_selftest(video_path: PathBuf) -> Result<(), String> {
     };
     let te = Instant::now();
     let cancel = std::sync::atomic::AtomicBool::new(false);
-    let (bytes, frames) = media::exporter::run_export_headless(
+    let (bytes, frames, _) = media::exporter::run_export(
         video_path,
         out_gif.clone(),
         clips,
         settings,
         &cancel,
-    )?;
+        &|_, _| {},
+    )?
+    .ok_or("Export cancelled")?;
     println!(
         "EXPORT OK in {:.2}s | {} ({:.2} MB, {frames} frames)",
         te.elapsed().as_secs_f64(),
@@ -139,6 +144,10 @@ fn main() -> eframe::Result {
             std::process::exit(1);
         }
         return Ok(());
+    }
+    // A file dropped on the program still opens the window.
+    if args.get(1).is_some_and(|s| !PathBuf::from(s).is_file()) {
+        std::process::exit(cli::run(&args[1..]));
     }
 
     let options = eframe::NativeOptions {
