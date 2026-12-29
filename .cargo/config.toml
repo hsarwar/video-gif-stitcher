@@ -1,0 +1,3 @@
+# Include Microsoft's C++ runtime, so the program opens on PCs without it.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
