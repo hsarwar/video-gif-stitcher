@@ -50,9 +50,13 @@ try {
         Copy-Ffmpeg $distDir
         Write-Host "Ready to run in $distDir"
 
-        # The public download leaves FFmpeg out. setup.ps1 fetches it.
+        # Everything needed to run, with FFmpeg's own files unchanged.
         $zip = Join-Path $outDir "video-gif-stitcher-win64.zip"
-        Compress-Archive -Force -DestinationPath $zip -Path (Join-Path $outDir "video-gif-stitcher.exe"), (Join-Path $PSScriptRoot "setup.ps1")
+        Copy-Item (Join-Path $FfmpegDir "LICENSE") (Join-Path $outDir "FFmpeg-LICENSE.txt") -Force
+        Copy-Item (Join-Path $repoRoot "LICENSE") (Join-Path $outDir "LICENSE.txt") -Force
+        $names = @("video-gif-stitcher.exe", "ffmpeg.exe", "LICENSE.txt", "FFmpeg-LICENSE.txt")
+        $names += Get-ChildItem (Join-Path $FfmpegDir "bin\*.dll") | ForEach-Object Name
+        Compress-Archive -Force -DestinationPath $zip -Path ($names | ForEach-Object { Join-Path $outDir $_ })
         Write-Host "Download for others: $zip"
     }
 }

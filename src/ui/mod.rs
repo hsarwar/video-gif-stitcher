@@ -143,9 +143,12 @@ fn show_unfinished(ui: &mut egui::Ui, stage: &ExportStage, height: f32) {
 }
 
 impl StitcherApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, video: Option<PathBuf>) -> Self {
         let mut app = Self::from_context(&cc.egui_ctx);
         app.restore_prefs(&cc.egui_ctx);
+        if let Some(path) = video {
+            app.load_video(path);
+        }
         app
     }
 

@@ -34,15 +34,6 @@ pub(super) fn executable() -> Result<PathBuf, String> {
     if beside.is_file() {
         return Ok(beside);
     }
-    // FFmpeg may also be installed separately, in a folder on PATH.
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    if let Some(found) = std::env::split_paths(&path)
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(name))
-        .find(|file| file.is_file())
-    {
-        return Ok(found);
-    }
     // Developers running cargo test or cargo run use the same FFmpeg kit.
     #[cfg(any(test, debug_assertions))]
     if let Some(root) = option_env!("FFMPEG_DIR") {
@@ -52,7 +43,7 @@ pub(super) fn executable() -> Result<PathBuf, String> {
         }
     }
     Err(format!(
-        "Missing {name}. Install FFmpeg, or keep {name} beside GIF Stitcher."
+        "Missing {name}. Keep it beside the GIF Stitcher executable."
     ))
 }
 

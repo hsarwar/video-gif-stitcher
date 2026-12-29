@@ -2,7 +2,6 @@ mod cli;
 mod commands;
 mod mcp;
 mod media;
-mod setup;
 mod state;
 mod ui;
 
@@ -133,23 +132,36 @@ fn run_selftest(video_path: PathBuf) -> Result<(), String> {
 
 const APP_TITLE: &str = concat!("GIF Stitcher v", env!("CARGO_PKG_VERSION"));
 
+/// Closes the empty terminal that older Windows versions open with the window.
+/// One that the program was started from stays.
+#[cfg(windows)]
+fn close_own_terminal() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+        fn FreeConsole() -> i32;
+    }
+    let mut list = [0; 2];
+    // SAFETY: the list has room for the given count.
+    unsafe {
+        if GetConsoleProcessList(list.as_mut_ptr(), 2) == 1 {
+            FreeConsole();
+        }
+    }
+}
+
 fn main() -> eframe::Result {
-    let args: Vec<String> = std::env::args().collect();
+    // Windows passes a video dropped on the program, or opened with it.
+    let video = std::env::args_os()
+        .nth(1)
+        .map(PathBuf::from)
+        .filter(|p| p.is_file());
+    let args: Vec<String> = std::env::args_os()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
     if args.get(1).is_some_and(|s| s == "--version") {
         println!("{APP_TITLE}");
         return Ok(());
-    }
-    let with_window = args.get(1).is_none_or(|s| PathBuf::from(s).is_file());
-    if let Err(message) = setup::check_ffmpeg() {
-        eprintln!("{message}");
-        if with_window {
-            rfd::MessageDialog::new()
-                .set_level(rfd::MessageLevel::Error)
-                .set_title(APP_TITLE)
-                .set_description(message)
-                .show();
-        }
-        std::process::exit(1);
     }
     if args.len() >= 3 && args[1] == "--selftest" {
         if let Err(e) = run_selftest(PathBuf::from(&args[2])) {
@@ -158,10 +170,12 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
-    // A file dropped on the program still opens the window.
-    if !with_window {
+    if args.len() > 1 && video.is_none() {
         std::process::exit(cli::run(&args[1..]));
     }
+
+    #[cfg(windows)]
+    close_own_terminal();
 
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
@@ -178,6 +192,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "video-gif-stitcher",
         options,
-        Box::new(|cc| Ok(Box::new(ui::StitcherApp::new(cc)))),
+        Box::new(|cc| Ok(Box::new(ui::StitcherApp::new(cc, video)))),
     )
 }

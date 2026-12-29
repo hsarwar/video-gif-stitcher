@@ -1,15 +1,11 @@
 <#
 .SYNOPSIS
-Downloads the exact FFmpeg version GIF Stitcher needs.
+Downloads the FFmpeg 8.1 files needed to build and test GIF Stitcher.
 
 .DESCRIPTION
-Beside video-gif-stitcher.exe, or with -AppFolder, puts the FFmpeg files next
-to the program. In the source code's scripts folder, prepares .deps for building.
+Only for building from source. Finished downloads of GIF Stitcher include these files.
 #>
-param(
-    [string]$AppFolder,
-    [string]$DepsFolder = (Join-Path $PSScriptRoot "..\.deps")
-)
+param([string]$DepsFolder = (Join-Path $PSScriptRoot "..\.deps"))
 
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue" # The progress bar makes downloads far slower.
@@ -18,16 +14,7 @@ $name = "ffmpeg-8.1-full_build-shared"
 $url = "https://github.com/GyanD/codexffmpeg/releases/download/8.1/$name.zip"
 $sha256 = "E184E012CA9A3527ED45D61F8E250C50B07B8661D90849820EA754239049EFB4"
 
-if (-not $AppFolder -and (Test-Path (Join-Path $PSScriptRoot "video-gif-stitcher.exe"))) {
-    $AppFolder = $PSScriptRoot
-    $pause = $true # Started by hand, so keep the window open to show the result.
-}
-if ($AppFolder) {
-    if (-not (Test-Path (Join-Path $AppFolder "video-gif-stitcher.exe"))) {
-        throw "video-gif-stitcher.exe is not in $AppFolder"
-    }
-}
-elseif (Test-Path (Join-Path $DepsFolder $name)) {
+if (Test-Path (Join-Path $DepsFolder $name)) {
     Write-Host "FFmpeg is already in $(Join-Path $DepsFolder $name)"
     return
 }
@@ -45,27 +32,11 @@ try {
     }
     Write-Host "Extracting..."
     Expand-Archive -Path $zip -DestinationPath $work
-    $source = Join-Path $work $name
-
-    if ($AppFolder) {
-        Copy-Item (Join-Path $source "bin\*.dll"), (Join-Path $source "bin\ffmpeg.exe") $AppFolder -Force
-        Copy-Item (Join-Path $source "LICENSE") (Join-Path $AppFolder "FFmpeg-LICENSE.txt") -Force
-        Write-Host "Ready. Open video-gif-stitcher.exe in $AppFolder"
-    }
-    else {
-        New-Item -ItemType Directory -Force -Path $DepsFolder | Out-Null
-        # Copy, because the temporary folder can be on another drive.
-        Copy-Item $source $DepsFolder -Recurse
-        Write-Host "Ready. Run scripts\build.ps1 next."
-    }
-}
-catch {
-    if (-not $pause) { throw }
-    Write-Host "FFmpeg was not installed. $_" -ForegroundColor Red
-    $failed = $true
+    New-Item -ItemType Directory -Force -Path $DepsFolder | Out-Null
+    # Copy, because the temporary folder can be on another drive.
+    Copy-Item (Join-Path $work $name) $DepsFolder -Recurse
+    Write-Host "Ready. Run scripts\build.ps1 next."
 }
 finally {
     Remove-Item $work -Recurse -Force
 }
-if ($pause) { Read-Host "Press Enter to close" | Out-Null }
-if ($failed) { exit 1 }
