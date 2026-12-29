@@ -1,12 +1,21 @@
 [package]
 name = "video-gif-stitcher"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2024"
 
 [dependencies]
+ab_glyph = "0.2.32"
+chrono = { version = "0.4.44", default-features = false, features = ["clock"] }
 eframe = "0.38.1"
+epaint_default_fonts = "0.38.1"
 ffmpeg-the-third = "=5.0.0"
 rfd = "0.18.0"
+
+image = { version = "0.25.10", default-features = false, features = ["gif"] }
+tempfile = "3.27"
+
+[build-dependencies]
+winresource = { version = "0.1.31", default-features = false }
 
 [profile.release]
 opt-level = 3

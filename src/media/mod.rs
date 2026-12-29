@@ -1,10 +1,13 @@
 pub mod decoder;
 pub mod exporter;
+mod stamp;
+pub mod thumbs;
+pub mod video;
 
 use std::path::{Path, PathBuf};
 
-use ffmpeg_the_third as ffmpeg;
 use ffmpeg::ffi;
+use ffmpeg_the_third as ffmpeg;
 
 #[derive(Debug, Clone)]
 pub struct VideoMeta {
@@ -45,14 +48,6 @@ pub struct DecodedFrame {
     pub gif_time_sec: Option<f64>,
     pub clip_index: Option<usize>,
     pub seek_gen: u64,
-}
-
-#[derive(Debug, Clone)]
-pub struct ThumbnailFrame {
-    pub index: usize,
-    pub width: u32,
-    pub height: u32,
-    pub pixels: Vec<u8>, // tightly packed RGBA
 }
 
 pub fn is_eagain(err: &ffmpeg::Error) -> bool {
@@ -145,9 +140,8 @@ pub fn open_video_stream(
         }
     };
 
-    let mut codec_ctx =
-        ffmpeg::codec::context::Context::from_parameters(video_stream.parameters())
-            .map_err(|e| format!("Failed to create codec context: {e}"))?;
+    let mut codec_ctx = ffmpeg::codec::context::Context::from_parameters(video_stream.parameters())
+        .map_err(|e| format!("Failed to create codec context: {e}"))?;
 
     // Enable multi-threaded decoding (auto thread count).
     codec_ctx.set_threading(ffmpeg::codec::threading::Config {
@@ -223,10 +217,7 @@ pub fn frame_pts_sec(
     time_base: ffmpeg::Rational,
     start_time_sec: f64,
 ) -> f64 {
-    let raw = frame
-        .timestamp()
-        .or_else(|| frame.pts())
-        .unwrap_or(0);
+    let raw = frame.timestamp().or_else(|| frame.pts()).unwrap_or(0);
     (raw as f64 * f64::from(time_base) - start_time_sec).max(0.0)
 }
 
@@ -277,12 +268,7 @@ pub fn seek_backward(
         }
         // Final fallback: seek by AV_TIME_BASE on default stream.
         let ts_av = (abs_sec * f64::from(ffi::AV_TIME_BASE)).round() as i64;
-        let rc3 = ffi::av_seek_frame(
-            ictx.as_mut_ptr(),
-            -1,
-            ts_av,
-            ffi::AVSEEK_FLAG_BACKWARD,
-        );
+        let rc3 = ffi::av_seek_frame(ictx.as_mut_ptr(), -1, ts_av, ffi::AVSEEK_FLAG_BACKWARD);
         if rc3 >= 0 {
             return Ok(());
         }

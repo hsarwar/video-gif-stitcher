@@ -32,14 +32,14 @@ try {
     }
 
     $outDir = Join-Path $repoRoot "target\$Profile"
-    Copy-Item -Path (Join-Path $FfmpegDir "bin\*.dll") -Destination $outDir -Force
+    Copy-Item -Path (Join-Path $FfmpegDir "bin\*.dll"), (Join-Path $FfmpegDir "bin\ffmpeg.exe") -Destination $outDir -Force
     Write-Host "Copied FFmpeg runtime DLLs to $outDir"
 
     if ($Profile -eq "release") {
         $distDir = Join-Path $repoRoot "dist"
         New-Item -ItemType Directory -Force -Path $distDir | Out-Null
         Copy-Item -Path (Join-Path $outDir "video-gif-stitcher.exe") -Destination $distDir -Force
-        Copy-Item -Path (Join-Path $FfmpegDir "bin\*.dll") -Destination $distDir -Force
+        Copy-Item -Path (Join-Path $FfmpegDir "bin\*.dll"), (Join-Path $FfmpegDir "bin\ffmpeg.exe") -Destination $distDir -Force
         Write-Host "Portable bundle ready in $distDir"
     }
 }

@@ -105,11 +105,17 @@ fn run_selftest(video_path: PathBuf) -> Result<(), String> {
         fps: 10,
         loop_mode: state::LoopMode::Forever,
         quality: state::QualityPreset::Balanced,
+        ..Default::default()
     };
     let te = Instant::now();
     let cancel = std::sync::atomic::AtomicBool::new(false);
-    let (bytes, frames) =
-        media::exporter::run_export_headless(video_path, out_gif.clone(), clips, settings, &cancel)?;
+    let (bytes, frames) = media::exporter::run_export_headless(
+        video_path,
+        out_gif.clone(),
+        clips,
+        settings,
+        &cancel,
+    )?;
     println!(
         "EXPORT OK in {:.2}s | {} ({:.2} MB, {frames} frames)",
         te.elapsed().as_secs_f64(),
@@ -119,8 +125,14 @@ fn run_selftest(video_path: PathBuf) -> Result<(), String> {
     Ok(())
 }
 
+const APP_TITLE: &str = concat!("GIF Stitcher v", env!("CARGO_PKG_VERSION"));
+
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|s| s == "--version") {
+        println!("{APP_TITLE}");
+        return Ok(());
+    }
     if args.len() >= 3 && args[1] == "--selftest" {
         if let Err(e) = run_selftest(PathBuf::from(&args[2])) {
             eprintln!("SELFTEST FAILED: {e}");
@@ -131,7 +143,11 @@ fn main() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
-            .with_title("video-gif-stitcher")
+            .with_title(APP_TITLE)
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/splice.png"))
+                    .expect("embedded Splice window icon"),
+            )
             .with_inner_size([1360.0, 860.0])
             .with_min_inner_size([960.0, 640.0]),
         ..Default::default()

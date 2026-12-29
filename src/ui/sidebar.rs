@@ -1,9 +1,10 @@
-use eframe::egui::{
-    self, Align, Frame, Layout, Panel, RichText, ScrollArea, Sense, Stroke, Vec2,
-};
+use eframe::egui::{self, Align, Frame, Layout, Panel, RichText, ScrollArea, Sense, Stroke};
 
-use crate::state::{fmt_time, parse_time_input, total_clip_duration};
-use crate::ui::StitcherApp;
+use crate::state::{MIN_CLIP, edit_time, parse_time_input, total_clip_duration};
+use crate::ui::{
+    StitcherApp,
+    icons::{self, Icon},
+};
 
 impl StitcherApp {
     pub fn render_sidebar(&mut self, ui: &mut egui::Ui) {
@@ -11,74 +12,92 @@ impl StitcherApp {
             .exact_size(360.0)
             .resizable(false)
             .show(ui, |ui| {
-                ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    let total = total_clip_duration(&self.clips);
-                    ui.horizontal(|ui| {
-                        ui.strong(format!("Marked Clips ({})", self.clips.len()));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.weak(format!("{total:.1}s total"));
-                        });
+                let total = total_clip_duration(&self.clips);
+                ui.horizontal(|ui| {
+                    ui.strong(format!("Clips  ·  {}", self.clips.len()));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.weak(format!("{total:.1}s total"));
                     });
-                    ui.add_space(6.0);
+                });
+                ui.add_space(6.0);
 
-                    // Manual add range form
-                    Frame::group(ui.style()).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let s_resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.add_start_text)
-                                    .desired_width(105.0)
-                                    .hint_text("Start (1:12)"),
-                            );
-                            ui.label("–");
-                            let e_resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.add_end_text)
-                                    .desired_width(105.0)
-                                    .hint_text("End (1:18)"),
-                            );
-                            let submitted_enter = (s_resp.lost_focus() || e_resp.lost_focus())
-                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            let clicked_add = ui
-                                .add_enabled(self.meta.is_some(), egui::Button::new("+ Add"))
-                                .clicked();
+                // Manual add range form
+                Frame::group(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let s_resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.add_start_text)
+                                .desired_width(96.0)
+                                .hint_text("Start time"),
+                        );
+                        ui.label("–");
+                        let e_resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.add_end_text)
+                                .desired_width(96.0)
+                                .hint_text("End time"),
+                        );
+                        let submitted_enter = (s_resp.lost_focus() || e_resp.lost_focus())
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let clicked_add = ui
+                            .add_enabled(self.meta.is_some(), egui::Button::new("+ Add"))
+                            .clicked();
 
-                            if (clicked_add || submitted_enter) && self.meta.is_some() {
-                                let dur = self.meta.as_ref().map(|m| m.duration).unwrap_or(0.0);
-                                match (
-                                    parse_time_input(&self.add_start_text),
-                                    parse_time_input(&self.add_end_text),
-                                ) {
-                                    (Some(s), Some(e)) => {
-                                        if s < 0.0 || e > dur || e <= s {
-                                            self.form_msg = format!(
-                                                "Range must be 0 – {dur:.1}s (end > start)."
-                                            );
-                                        } else if self.add_clip(s, e) {
-                                            self.form_msg.clear();
-                                            self.add_start_text.clear();
-                                            self.add_end_text.clear();
-                                        }
-                                    }
-                                    _ => {
-                                        self.form_msg =
-                                            "Enter seconds (45) or mm:ss (1:15).".into();
+                        if (clicked_add || submitted_enter) && self.meta.is_some() {
+                            let dur = self.meta.as_ref().map(|m| m.duration).unwrap_or(0.0);
+                            match (
+                                parse_time_input(&self.add_start_text),
+                                parse_time_input(&self.add_end_text),
+                            ) {
+                                (Some(s), Some(e)) => {
+                                    if s < 0.0 || e > dur || e <= s {
+                                        self.form_msg = format!(
+                                            "Range must be 0 – {dur:.1}s (end > start)."
+                                        );
+                                    } else if self.add_clip(s, e) {
+                                        self.form_msg.clear();
+                                        self.add_start_text.clear();
+                                        self.add_end_text.clear();
                                     }
                                 }
+                                _ => {
+                                    self.form_msg =
+                                        "Enter seconds (45) or mm:ss (1:15).".into();
+                                }
+                            }
+                        }
+                    });
+                });
+
+                if !self.form_msg.is_empty() {
+                    ui.colored_label(ui.visuals().error_fg_color, &self.form_msg);
+                }
+                ui.add_space(6.0);
+
+                if !self.clips.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.weak("Drag the handle to reorder");
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("Clear all").clicked() {
+                                self.clips.clear();
+                                self.edit_buffers.clear();
+                                self.dragging_clip_id = None;
+                                self.selected_clip_id = None;
+                                self.pause_for_edit();
+                                self.gif_time = 0.0;
+                                self.pending_in = None;
+                                self.show_toast("Cleared all clips");
                             }
                         });
                     });
+                }
 
-                    if !self.form_msg.is_empty() {
-                        ui.colored_label(ui.visuals().error_fg_color, &self.form_msg);
-                    }
-                    ui.add_space(6.0);
-
-                    // Clip list
+                // Only the clip cards scroll. Keep their controls visible.
+                ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     if self.clips.is_empty() {
                         Frame::group(ui.style()).show(ui, |ui| {
                             ui.vertical_centered(|ui| {
                                 ui.add_space(12.0);
                                 ui.weak(
-                                    "No clips yet.\nEnter a range above, or press I and O while scrubbing.",
+                                    "Press +0.5s to start a clip.\nFor a custom range, mark the start with I and the end with O.",
                                 );
                                 ui.add_space(12.0);
                             });
@@ -98,7 +117,7 @@ impl StitcherApp {
                             let clip = self.clips[idx].clone();
                             let is_active = self.selected_clip_id == Some(clip.id);
                             let entry = self.edit_buffers.entry(clip.id).or_insert_with(|| {
-                                (format!("{:.1}s", clip.start), format!("{:.1}s", clip.end))
+                                (edit_time(clip.start), edit_time(clip.end))
                             });
 
                             let mut frame = Frame::group(ui.style());
@@ -109,13 +128,7 @@ impl StitcherApp {
                             let resp = frame
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        let handle = ui
-                                            .add(
-                                                egui::Button::new(RichText::new("⋮⋮").weak())
-                                                    .frame(false)
-                                                    .sense(Sense::click_and_drag()),
-                                            )
-                                            .on_hover_text("Drag up/down to reorder clip");
+                                        let handle = icons::button(ui,true,Icon::Grip,"Drag to reorder clip");
                                         if handle.drag_started() {
                                             self.dragging_clip_id = Some(clip.id);
                                         }
@@ -124,19 +137,13 @@ impl StitcherApp {
                                             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                                         }
 
-                                        let (dot_r, _) =
-                                            ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
-                                        ui.painter()
-                                            .circle_filled(dot_r.center(), 5.0, clip.color);
-
                                         if ui
                                             .add(
                                                 egui::Label::new(
                                                     RichText::new(format!(
-                                                        "#{} · {}–{}",
+                                                        "Clip {}  ·  {:.1}s",
                                                         idx + 1,
-                                                        fmt_time(clip.start),
-                                                        fmt_time(clip.end),
+                                                        clip.duration(),
                                                     ))
                                                     .strong(),
                                                 )
@@ -149,11 +156,7 @@ impl StitcherApp {
                                         }
 
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if ui
-                                                .small_button("Remove")
-                                                .on_hover_text("Delete this clip")
-                                                .clicked()
-                                            {
+                                            if icons::button(ui,true,Icon::Trash,"Remove clip").clicked() {
                                                 action_remove = Some(clip.id);
                                             }
                                             if ui
@@ -170,14 +173,14 @@ impl StitcherApp {
                                         ui.weak("Start");
                                         let s_ed = ui.add(
                                             egui::TextEdit::singleline(&mut entry.0)
-                                                .desired_width(92.0)
+                                                .desired_width(84.0)
                                                 .font(egui::TextStyle::Monospace),
                                         );
-                                        ui.weak("→");
+                                        ui.add_space(4.0);
                                         ui.weak("End");
                                         let e_ed = ui.add(
                                             egui::TextEdit::singleline(&mut entry.1)
-                                                .desired_width(92.0)
+                                                .desired_width(84.0)
                                                 .font(egui::TextStyle::Monospace),
                                         );
 
@@ -189,19 +192,19 @@ impl StitcherApp {
                                                 parse_time_input(&entry.0),
                                                 parse_time_input(&entry.1),
                                             ) {
-                                                if s >= 0.0 && e <= dur && e - s >= 0.2 {
-                                                    action_apply = Some((
-                                                        clip.id,
-                                                        (s * 10.0).round() / 10.0,
-                                                        (e * 10.0).round() / 10.0,
-                                                    ));
+                                                let s = if entry.0 == edit_time(clip.start) { clip.start } else { s };
+                                                let e = if entry.1 == edit_time(clip.end) { clip.end } else { e };
+                                                if s >= 0.0 && e <= dur && e - s >= MIN_CLIP - 1e-6 {
+                                                    if s != clip.start || e != clip.end {
+                                                        action_apply = Some((clip.id, s, e));
+                                                    }
                                                 } else {
-                                                    entry.0 = format!("{:.1}s", clip.start);
-                                                    entry.1 = format!("{:.1}s", clip.end);
+                                                    entry.0 = edit_time(clip.start);
+                                                    entry.1 = edit_time(clip.end);
                                                 }
                                             } else {
-                                                entry.0 = format!("{:.1}s", clip.start);
-                                                entry.1 = format!("{:.1}s", clip.end);
+                                                entry.0 = edit_time(clip.start);
+                                                entry.1 = edit_time(clip.end);
                                             }
                                         }
                                     });
@@ -273,27 +276,14 @@ impl StitcherApp {
                                 c.start = s;
                                 c.end = e;
                                 self.edit_buffers
-                                    .insert(id, (format!("{s:.1}s"), format!("{e:.1}s")));
+                                    .insert(id, (edit_time(s), edit_time(e)));
+                                self.pause_for_edit();
+                                self.selected_clip_id = Some(id);
                                 self.jump_to_time(s);
                                 self.sync_gif_settings_to_engine();
                             }
                         }
                     }
-
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.weak("Drag ⋮⋮ to reorder · colored box tracks active clip");
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if !self.clips.is_empty() && ui.small_button("Clear all").clicked() {
-                                self.clips.clear();
-                                self.edit_buffers.clear();
-                                self.selected_clip_id = None;
-                                self.playing = false;
-                                self.engine.pause();
-                                self.show_toast("Cleared all clips");
-                            }
-                        });
-                    });
                 });
             });
     }

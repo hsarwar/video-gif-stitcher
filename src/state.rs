@@ -1,7 +1,7 @@
 use eframe::egui::Color32;
 
 /// Semantic clip colors used only to distinguish marked clips across the timeline,
-/// sidebar cards, and stitched output bar. All chrome uses stock `egui` visuals.
+/// sidebar cards, and stitched output bar.
 pub const CLIP_COLORS: [Color32; 8] = [
     Color32::from_rgb(0x38, 0xbd, 0xf8), // sky
     Color32::from_rgb(0xff, 0x6b, 0x4a), // coral
@@ -16,6 +16,8 @@ pub const CLIP_COLORS: [Color32; 8] = [
 pub fn with_alpha(c: Color32, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
 }
+
+pub const MIN_CLIP: f64 = 0.2;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Clip {
@@ -62,6 +64,14 @@ pub enum LoopMode {
 }
 
 impl LoopMode {
+    pub fn output_frames(self, forward: u64) -> u64 {
+        if self == Self::PingPong {
+            forward + forward.saturating_sub(2)
+        } else {
+            forward
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             LoopMode::Forever => "Forever",
@@ -122,6 +132,129 @@ impl QualityPreset {
     }
 }
 
+pub const GIF_MAX_FPS: u32 = 50;
+pub const SPEEDS: [u32; 9] = [25, 50, 75, 100, 125, 150, 200, 300, 400];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sampling {
+    pub fps: u32,
+    pub speed_pct: u32,
+}
+
+impl Sampling {
+    /// Source seconds between two output frames.
+    pub fn step(self) -> f64 {
+        self.speed_pct as f64 / (100.0 * self.fps as f64)
+    }
+
+    /// Carry fractional frames across cuts so e.g. two 0.5s cuts at 13 fps
+    /// produce 7 + 6 frames. Every cut must remain visible for at least one.
+    pub fn counts(self, clips: impl IntoIterator<Item = ClipRange>) -> impl Iterator<Item = u64> {
+        let divisor = self.speed_pct as u64 * 10_000;
+        let mut remainder = divisor / 2;
+        clips.into_iter().map(move |clip| {
+            let micros = (clip.end_us - clip.start_us).max(0) as u64;
+            let scaled = (micros * self.fps as u64).max(divisor) + remainder;
+            remainder = scaled % divisor;
+            scaled / divisor
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Crop {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl Crop {
+    pub fn full(w: u32, h: u32) -> Self {
+        Self { x: 0, y: 0, w, h }
+    }
+
+    pub fn valid(self, width: u32, height: u32) -> bool {
+        self.w >= 2
+            && self.h >= 2
+            && self.w <= width
+            && self.h <= height
+            && self.x <= width - self.w
+            && self.y <= height - self.h
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Corner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl Corner {
+    pub const ALL: [Self; 4] = [
+        Self::TopLeft,
+        Self::TopRight,
+        Self::BottomLeft,
+        Self::BottomRight,
+    ];
+
+    pub fn is_top(self) -> bool {
+        matches!(self, Self::TopLeft | Self::TopRight)
+    }
+
+    pub fn is_left(self) -> bool {
+        matches!(self, Self::TopLeft | Self::BottomLeft)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TopLeft => "Top left",
+            Self::TopRight => "Top right",
+            Self::BottomLeft => "Bottom left",
+            Self::BottomRight => "Bottom right",
+        }
+    }
+}
+
+/// Plays every clip at once in a grid, filled row by row in clip order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sheet {
+    pub cols: u32,
+    pub rows: u32,
+}
+
+impl Sheet {
+    pub const MAX_SIDE: u32 = 10;
+
+    /// The squarest grid that holds every clip.
+    pub fn for_clips(count: usize) -> Self {
+        let n = (count as u32).clamp(1, Self::MAX_SIDE * Self::MAX_SIDE);
+        let cols = (n as f64).sqrt().ceil() as u32;
+        Self {
+            cols,
+            rows: n.div_ceil(cols),
+        }
+    }
+
+    pub fn cells(self) -> usize {
+        (self.cols * self.rows) as usize
+    }
+
+    /// Pixels between neighbouring cells.
+    pub fn gap(self, width: u32) -> u32 {
+        (width / 240).clamp(1, 8)
+    }
+
+    /// Cell size for a requested sheet width and source aspect ratio.
+    pub fn cell_dims(self, width: u32, area: Crop) -> (u32, u32) {
+        let w = (width.saturating_sub(self.gap(width) * (self.cols - 1)) / self.cols).max(2);
+        let h = (w as f64 * area.h as f64 / area.w.max(1) as f64).round() as u32;
+        (w, h.max(2))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExportSettings {
     /// Target width in pixels; `0` means original video width.
@@ -129,6 +262,14 @@ pub struct ExportSettings {
     pub fps: u32,
     pub loop_mode: LoopMode,
     pub quality: QualityPreset,
+    pub crop: Option<Crop>,
+    pub speed_pct: u32,
+    /// Decimal kilobytes. Zero leaves the output unrestricted.
+    pub target_kb: u32,
+    /// Corner for the running source time, or `None` to leave it off.
+    pub stamp: Option<Corner>,
+    /// Play the clips side by side instead of one after another.
+    pub sheet: Option<Sheet>,
 }
 
 impl Default for ExportSettings {
@@ -138,61 +279,117 @@ impl Default for ExportSettings {
             fps: 15,
             loop_mode: LoopMode::Forever,
             quality: QualityPreset::Balanced,
+            crop: None,
+            speed_pct: 100,
+            target_kb: 0,
+            stamp: None,
+            sheet: None,
         }
     }
 }
 
 impl ExportSettings {
-    pub fn resolved_dims(&self, src_w: u32, src_h: u32) -> (u32, u32) {
-        if src_w == 0 || src_h == 0 {
-            let w = if self.width == 0 { 640 } else { self.width };
-            return (w, (w * 9 / 16).max(2));
+    pub fn sampling(self) -> Sampling {
+        Sampling {
+            fps: self.fps.clamp(1, GIF_MAX_FPS),
+            speed_pct: self.speed_pct.clamp(25, 400),
         }
-        let target_w = if self.width == 0 {
-            src_w
-        } else {
-            self.width.min(src_w)
-        };
-        let target_w = (target_w / 2 * 2).max(2);
-        let raw_h = ((target_w as f64) * (src_h as f64) / (src_w as f64)).round() as u32;
-        let target_h = (raw_h / 2 * 2).max(2);
-        (target_w, target_h)
     }
 
-    /// Returns `(width, height, total_frames, est_mb)` calibrated against real
-    /// live-action movie exports (~0.58 bytes/pixel/frame for Balanced).
-    pub fn estimate(&self, clips: &[Clip], src_w: u32, src_h: u32) -> (u32, u32, u64, f64) {
-        let total = total_clip_duration(clips);
-        let (w, h) = self.resolved_dims(src_w, src_h);
-        let loop_factor = if self.loop_mode == LoopMode::PingPong {
-            2.0
+    pub fn speed(self) -> f64 {
+        self.sampling().speed_pct as f64 / 100.0
+    }
+
+    pub fn area(&self, src_w: u32, src_h: u32) -> Crop {
+        self.crop.unwrap_or(Crop::full(src_w, src_h))
+    }
+
+    /// A sheet may be wider than the source, as long as its cells are not.
+    pub fn sheet_width(&self, area: Crop) -> u32 {
+        let cols = self.sheet.map_or(1, |s| s.cols);
+        if self.width == 0 {
+            area.w
         } else {
-            1.0
-        };
-        let frames = (total * self.fps as f64 * loop_factor).round() as u64;
-        if total <= 0.0 || frames == 0 {
-            return (w, h, 0, 0.0);
+            self.width.min(area.w * cols)
         }
-        const BYTES_PER_PIXEL_FRAME_BALANCED: f64 = 0.58;
-        let est_bytes = (frames as f64)
-            * (w as f64)
-            * (h as f64)
-            * BYTES_PER_PIXEL_FRAME_BALANCED
-            * self.quality.size_factor();
-        let mb = est_bytes / (1024.0 * 1024.0);
-        (w, h, frames, mb)
+    }
+
+    /// Output frames before any ping-pong return leg.
+    pub fn forward_frames(&self, clips: &[ClipRange]) -> u64 {
+        let rate = self.sampling();
+        match self.sheet {
+            // Cells run in parallel. Time each on its own so equal clips stay in step.
+            Some(sheet) => clips
+                .iter()
+                .take(sheet.cells())
+                .flat_map(|&c| rate.counts([c]))
+                .max()
+                .unwrap_or(0),
+            None => rate.counts(clips.iter().copied()).sum(),
+        }
+    }
+
+    pub fn resolved_dims(&self, src_w: u32, src_h: u32) -> (u32, u32) {
+        let area = self.area(src_w, src_h);
+        if let Some(sheet) = self.sheet {
+            let width = self.sheet_width(area);
+            let gap = sheet.gap(width);
+            let (w, h) = sheet.cell_dims(width, area);
+            return (
+                w * sheet.cols + gap * (sheet.cols - 1),
+                h * sheet.rows + gap * (sheet.rows - 1),
+            );
+        }
+        let w = if self.width == 0 {
+            area.w
+        } else {
+            self.width.min(area.w)
+        }
+        .max(2);
+        let h = (w as f64 * area.h as f64 / area.w.max(1) as f64).round() as u32;
+        (w, h.max(2))
+    }
+
+    pub fn frame_count(&self, clips: &[Clip]) -> u64 {
+        let ranges: Vec<_> = clips.iter().map(ClipRange::from_clip).collect();
+        self.loop_mode.output_frames(self.forward_frames(&ranges))
     }
 }
 
 pub fn total_clip_duration(clips: &[Clip]) -> f64 {
-    clips.iter().map(|c| c.duration()).sum()
+    clips.iter().fold(0.0, |total, c| total + c.duration())
 }
 
-pub fn find_clip_at_time(clips: &[Clip], t: f64) -> Option<(usize, &Clip)> {
+/// Prefer the selected clip when cuts overlap or share an endpoint.
+pub fn clip_at(clips: &[Clip], t: f64, selected: Option<u64>) -> Option<usize> {
     clips
         .iter()
         .enumerate()
-        .find(|(_, c)| t >= c.start - 0.001 && t <= c.end + 0.001)
+        .filter(|(_, c)| t >= c.start - 1e-6 && t <= c.end + 1e-6)
+        .min_by_key(|(_, c)| (Some(c.id) != selected, t >= c.end))
+        .map(|(i, _)| i)
+}
+
+pub fn half_second_range(
+    clip: Option<&Clip>,
+    playhead: f64,
+    duration: f64,
+    extend: bool,
+) -> Result<(f64, f64), &'static str> {
+    let start = clip.map_or(playhead, |c| c.start);
+    let end = clip.map_or(playhead, |c| c.end);
+    let next = if extend {
+        (end + 0.5).min(duration)
+    } else {
+        if clip.is_none() {
+            return Err("Move the playhead into a clip to shorten it");
+        }
+        (end - 0.5).max(start + MIN_CLIP).min(end)
+    };
+    if next - start < MIN_CLIP - 1e-6 {
+        return Err("Less than 0.2s of video left");
+    }
+    Ok((start, next))
 }
 
 pub fn map_gif_time_to_source(clips: &[Clip], gif_time: f64) -> Option<(usize, &Clip, f64)> {
@@ -202,13 +399,21 @@ pub fn map_gif_time_to_source(clips: &[Clip], gif_time: f64) -> Option<(usize, &
     let mut acc = 0.0;
     for (i, c) in clips.iter().enumerate() {
         let len = c.duration();
-        if gif_time <= acc + len || i == clips.len() - 1 {
+        if gif_time < acc + len - 1e-9 || i == clips.len() - 1 {
             let offset = (gif_time - acc).clamp(0.0, len);
             return Some((i, c, c.start + offset));
         }
         acc += len;
     }
     None
+}
+
+pub fn edit_time(sec: f64) -> String {
+    let mut value = format!("{sec:.3}");
+    while value.ends_with('0') && !value.ends_with(".0") {
+        value.pop();
+    }
+    format!("{value}s")
 }
 
 pub fn fmt_time(sec: f64) -> String {

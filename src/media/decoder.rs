@@ -6,19 +6,17 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use ffmpeg_the_third as ffmpeg;
 use ffmpeg::software::scaling::{context::Context as SwsContext, flag::Flags as SwsFlags};
 use ffmpeg::util::frame::video::Video as VideoFrame;
+use ffmpeg_the_third as ffmpeg;
 
 use crate::media::{
-    DecodedFrame, ThumbnailFrame, VideoMeta, copy_rgba_packed, fit_width, frame_pts_sec, is_eagain,
+    DecodedFrame, VideoMeta, copy_rgba_packed, fit_width, frame_pts_sec, is_eagain,
     open_video_stream, seek_backward,
 };
-use crate::state::{ClipRange, LoopMode, PreviewMode};
+use crate::state::{ClipRange, LoopMode, PreviewMode, Sampling};
 
-const PREVIEW_MAX_WIDTH: u32 = 960;
-const THUMB_WIDTH: u32 = 160;
-const THUMB_COUNT: usize = 24;
+const PREVIEW_MAX_WIDTH: u32 = 1280;
 const GIF_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
@@ -27,7 +25,6 @@ pub enum DecoderEvent {
     Frame(DecodedFrame),
     GifCaching { progress: f32 },
     GifCacheReady,
-    Thumbnail(ThumbnailFrame),
     PlaybackEnded,
     Error(String),
 }
@@ -40,14 +37,14 @@ enum ControlMsg {
     PlayGif {
         clips: Vec<ClipRange>,
         loop_mode: LoopMode,
-        fps: u32,
+        rate: Sampling,
         start_gif_time: f64,
     },
     Pause,
     UpdateGifSettings {
         clips: Vec<ClipRange>,
         loop_mode: LoopMode,
-        fps: u32,
+        rate: Sampling,
     },
     Shutdown,
 }
@@ -68,7 +65,6 @@ pub struct VideoEngine {
     latest_seek: Arc<SharedSeek>,
     seek_gen: Arc<AtomicU64>,
     cmd_seq: Arc<AtomicU64>,
-    thumb_cancel: Arc<Mutex<Arc<AtomicBool>>>,
     playing_flag: Arc<AtomicBool>,
     wake: Arc<WakeState>,
     worker: Option<thread::JoinHandle<()>>,
@@ -83,7 +79,6 @@ impl VideoEngine {
         });
         let seek_gen = Arc::new(AtomicU64::new(0));
         let cmd_seq = Arc::new(AtomicU64::new(0));
-        let thumb_cancel = Arc::new(Mutex::new(Arc::new(AtomicBool::new(false))));
         let playing_flag = Arc::new(AtomicBool::new(false));
         let wake = Arc::new(WakeState {
             paused: Mutex::new(true),
@@ -93,7 +88,6 @@ impl VideoEngine {
         let seek_clone = Arc::clone(&latest_seek);
         let gen_clone = Arc::clone(&seek_gen);
         let cmd_seq_clone = Arc::clone(&cmd_seq);
-        let thumb_cancel_clone = Arc::clone(&thumb_cancel);
         let playing_clone = Arc::clone(&playing_flag);
         let wake_clone = Arc::clone(&wake);
 
@@ -107,7 +101,6 @@ impl VideoEngine {
                     seek_clone,
                     gen_clone,
                     cmd_seq_clone,
-                    thumb_cancel_clone,
                     playing_clone,
                     wake_clone,
                 );
@@ -120,7 +113,6 @@ impl VideoEngine {
             latest_seek,
             seek_gen,
             cmd_seq,
-            thumb_cancel,
             playing_flag,
             wake,
             worker: Some(worker),
@@ -170,7 +162,7 @@ impl VideoEngine {
         &self,
         clips: Vec<ClipRange>,
         loop_mode: LoopMode,
-        fps: u32,
+        rate: Sampling,
         start_gif_time: f64,
     ) {
         self.playing_flag.store(true, Ordering::SeqCst);
@@ -178,18 +170,18 @@ impl VideoEngine {
         let _ = self.cmd_tx.send(ControlMsg::PlayGif {
             clips,
             loop_mode,
-            fps,
+            rate,
             start_gif_time,
         });
         self.notify();
     }
 
-    pub fn update_gif_settings(&self, clips: Vec<ClipRange>, loop_mode: LoopMode, fps: u32) {
+    pub fn update_gif_settings(&self, clips: Vec<ClipRange>, loop_mode: LoopMode, rate: Sampling) {
         self.cmd_seq.fetch_add(1, Ordering::SeqCst);
         let _ = self.cmd_tx.send(ControlMsg::UpdateGifSettings {
             clips,
             loop_mode,
-            fps,
+            rate,
         });
         self.notify();
     }
@@ -209,12 +201,6 @@ impl VideoEngine {
         out
     }
 
-    pub fn cancel_thumbnails(&self) {
-        if let Ok(guard) = self.thumb_cancel.lock() {
-            guard.store(true, Ordering::SeqCst);
-        }
-    }
-
     fn notify(&self) {
         if let Ok(mut p) = self.wake.paused.lock() {
             *p = false;
@@ -225,7 +211,7 @@ impl VideoEngine {
 
 impl Drop for VideoEngine {
     fn drop(&mut self) {
-        self.cancel_thumbnails();
+        self.cmd_seq.fetch_add(1, Ordering::SeqCst);
         self.playing_flag.store(false, Ordering::SeqCst);
         let _ = self.cmd_tx.send(ControlMsg::Shutdown);
         self.notify();
@@ -235,11 +221,11 @@ impl Drop for VideoEngine {
     }
 }
 
-struct OpenSession {
+pub(super) struct OpenSession {
     ictx: ffmpeg::format::context::Input,
     stream_index: usize,
     decoder: ffmpeg::decoder::Video,
-    meta: VideoMeta,
+    pub(super) meta: VideoMeta,
     scaler: Option<SwsContext>,
     scaler_cfg: (ffmpeg::format::Pixel, u32, u32, u32, u32),
     current_pts: f64,
@@ -247,7 +233,7 @@ struct OpenSession {
 }
 
 impl OpenSession {
-    fn open(path: &PathBuf) -> Result<Self, String> {
+    pub(super) fn open(path: &PathBuf) -> Result<Self, String> {
         let (ictx, stream_index, decoder, meta) = open_video_stream(path)?;
         Ok(Self {
             ictx,
@@ -261,7 +247,7 @@ impl OpenSession {
         })
     }
 
-    fn convert_to_rgba(
+    pub(super) fn convert_to_rgba(
         &mut self,
         decoded: &VideoFrame,
         max_w: u32,
@@ -280,7 +266,7 @@ impl OpenSession {
                 ffmpeg::format::Pixel::RGBA,
                 dst_w,
                 dst_h,
-                SwsFlags::FAST_BILINEAR,
+                SwsFlags::LANCZOS,
             )
             .map_err(|e| format!("Failed to create scaler: {e}"))?;
             self.scaler = Some(sws);
@@ -294,7 +280,7 @@ impl OpenSession {
         Ok((dst_w, dst_h, Arc::new(copy_rgba_packed(&rgba))))
     }
 
-    fn decode_next_raw(&mut self, out: &mut VideoFrame) -> Result<bool, String> {
+    pub(super) fn decode_next_raw(&mut self, out: &mut VideoFrame) -> Result<bool, String> {
         loop {
             match self.decoder.receive_frame(out) {
                 Ok(()) => return Ok(true),
@@ -337,6 +323,13 @@ impl OpenSession {
         }
     }
 
+    pub(super) fn seek_before(&mut self, target_sec: f64) -> Result<(), String> {
+        seek_backward(&mut self.ictx, self.stream_index, &self.meta, target_sec)?;
+        self.decoder.flush();
+        self.eof_reached = false;
+        Ok(())
+    }
+
     fn seek_to_scaled(
         &mut self,
         target_sec: f64,
@@ -344,22 +337,24 @@ impl OpenSession {
         seek_gen: u64,
     ) -> Result<DecodedFrame, String> {
         let clamped = target_sec.clamp(0.0, self.meta.duration.max(0.0));
-        seek_backward(&mut self.ictx, self.stream_index, &self.meta, clamped)?;
-        self.decoder.flush();
-        self.eof_reached = false;
+        self.seek_before(clamped)?;
 
         let mut decoded = VideoFrame::empty();
         let mut last_pts = clamped;
+        let mut last_frame = VideoFrame::empty();
         let mut got_any = false;
         let frame_dur = 1.0 / self.meta.fps.max(1.0);
         let threshold = (clamped - frame_dur * 0.45).max(0.0);
 
-        for _ in 0..600 {
+        loop {
+            // receive_frame clears its output on EOF. Retain the last good
+            // image when seeking to the exact end of the video.
             if !self.decode_next_raw(&mut decoded)? {
                 break;
             }
+            std::mem::swap(&mut decoded, &mut last_frame);
             got_any = true;
-            last_pts = frame_pts_sec(&decoded, self.meta.time_base, self.meta.start_time_sec);
+            last_pts = frame_pts_sec(&last_frame, self.meta.time_base, self.meta.start_time_sec);
             if last_pts >= threshold {
                 break;
             }
@@ -370,7 +365,7 @@ impl OpenSession {
         }
 
         self.current_pts = last_pts;
-        let (w, h, pixels) = self.convert_to_rgba(&decoded, max_w)?;
+        let (w, h, pixels) = self.convert_to_rgba(&last_frame, max_w)?;
         Ok(DecodedFrame {
             width: w,
             height: h,
@@ -409,55 +404,90 @@ impl OpenSession {
 struct GifPlayState {
     clips: Vec<ClipRange>,
     loop_mode: LoopMode,
-    fps: u32,
+    rate: Sampling,
     cache: Vec<DecodedFrame>,
     cache_index: usize,
     direction: i32,
     cache_ready: bool,
-    preview_max_w: u32,
+    buffer_capacity: usize,
+    stream: Option<Receiver<Result<DecodedFrame, String>>>,
     play_anchor_wall: Instant,
     play_anchor_step: usize,
-    playback_order_idx: usize,
+    start_time: f64,
 }
 
 impl GifPlayState {
-    fn new(clips: Vec<ClipRange>, loop_mode: LoopMode, fps: u32, src_w: u32, src_h: u32) -> Self {
-        let total_secs: f64 = clips
-            .iter()
-            .map(|c| ((c.end_us - c.start_us).max(0) as f64) / 1_000_000.0)
-            .sum();
-        let est_frames = (total_secs * fps.max(1) as f64).ceil().max(1.0);
-        let aspect = if src_w > 0 && src_h > 0 {
-            src_h as f64 / src_w as f64
-        } else {
-            9.0 / 16.0
-        };
-        let mut preview_max_w = 640u32;
-        for w in [640u32, 540, 480, 360, 280] {
-            let h = (w as f64 * aspect).round();
-            if est_frames * (w as f64) * h * 4.0 <= GIF_CACHE_MAX_BYTES as f64 {
-                preview_max_w = w;
-                break;
-            }
-            preview_max_w = w;
-        }
+    fn new(
+        clips: Vec<ClipRange>,
+        loop_mode: LoopMode,
+        rate: Sampling,
+        src_w: u32,
+        src_h: u32,
+    ) -> Self {
+        // Keep the same pixel grid and resampling filter for both playback modes.
+        // For long sequences, bound the number of frames, never their resolution.
+        let (w, h) = fit_width(src_w, src_h, PREVIEW_MAX_WIDTH);
+        let buffer_capacity = (GIF_CACHE_MAX_BYTES / (w as usize * h as usize * 4)).max(1);
         Self {
             clips,
             loop_mode,
-            fps: fps.max(1),
+            rate,
             cache: Vec::new(),
             cache_index: 0,
             direction: 1,
             cache_ready: false,
-            preview_max_w,
+            buffer_capacity,
+            stream: None,
             play_anchor_wall: Instant::now(),
             play_anchor_step: 0,
-            playback_order_idx: 0,
+            start_time: 0.0,
         }
     }
 
+    fn needs_stream(&self) -> bool {
+        self.rate.counts(self.clips.iter().copied()).sum::<u64>() > self.buffer_capacity as u64
+    }
+
+    fn start_stream(&mut self, path: PathBuf) {
+        let (tx, rx) = mpsc::sync_channel(self.buffer_capacity.min(16));
+        let clips = self.clips.clone();
+        let rate = self.rate;
+        let repeat = self.loop_mode == LoopMode::Forever;
+        let mut from = self.start_time;
+        self.stream = Some(rx);
+        self.play_anchor_step = 0;
+        thread::spawn(move || {
+            let result = (|| -> Result<(), String> {
+                let mut session = OpenSession::open(&path)?;
+                loop {
+                    let complete = sample_sequence(&mut session, &clips, rate, from, 0, |frame| {
+                        tx.send(Ok(frame)).is_ok()
+                    })?;
+                    if !complete || !repeat {
+                        break;
+                    }
+                    from = 0.0;
+                }
+                Ok(())
+            })();
+            if let Err(e) = result {
+                let _ = tx.send(Err(e));
+            }
+        });
+    }
+
+    fn restart(&mut self, time: f64) {
+        self.cache_index = self
+            .cache
+            .partition_point(|f| f.gif_time_sec.unwrap_or_default() < time - 1e-7)
+            .min(self.cache.len().saturating_sub(1));
+        self.direction = 1;
+        self.play_anchor_wall = Instant::now();
+        self.play_anchor_step = 0;
+    }
+
     fn reset_cache(&mut self, src_w: u32, src_h: u32) {
-        *self = Self::new(self.clips.clone(), self.loop_mode, self.fps, src_w, src_h);
+        *self = Self::new(self.clips.clone(), self.loop_mode, self.rate, src_w, src_h);
     }
 }
 
@@ -479,8 +509,58 @@ fn sleep_until(deadline: Instant) {
     }
 }
 
-/// Pre-decodes the entire stitched clip sequence at full CPU speed (no sleeping),
-/// picking the frame closest to each target sample time for even cadence.
+/// A shared sampler makes a cached short loop and a streaming long sequence
+/// display the same source pixels at any given cut.
+fn sample_sequence(
+    s: &mut OpenSession,
+    clips: &[ClipRange],
+    rate: Sampling,
+    from: f64,
+    seek_gen: u64,
+    mut emit: impl FnMut(DecodedFrame) -> bool,
+) -> Result<bool, String> {
+    let mut elapsed = 0.0;
+    let counts = rate.counts(clips.iter().copied());
+    for (clip_idx, (clip, slots)) in clips.iter().zip(counts).enumerate() {
+        let start = clip.start_us as f64 / 1_000_000.0;
+        let end = clip.end_us as f64 / 1_000_000.0;
+        let first = ((from - elapsed) / rate.step() - 1e-6).ceil().max(0.0) as u64;
+        if first >= slots {
+            elapsed += end - start;
+            continue;
+        }
+        let mut prev = s.seek_to_scaled(
+            start + first as f64 * rate.step(),
+            PREVIEW_MAX_WIDTH,
+            seek_gen,
+        )?;
+        let mut next = s.next_frame_scaled(PREVIEW_MAX_WIDTH, seek_gen)?;
+        for slot in first..slots {
+            let offset = slot as f64 * rate.step();
+            let target = start + offset;
+            while let Some(f) = next.as_ref() {
+                if f.pts_sec >= end - 1e-7 || f.pts_sec > target {
+                    break;
+                }
+                prev = next.take().unwrap();
+                next = s.next_frame_scaled(PREVIEW_MAX_WIDTH, seek_gen)?;
+            }
+            let mut frame = next
+                .as_ref()
+                .filter(|f| f.pts_sec < end - 1e-7 && f.pts_sec - target < target - prev.pts_sec)
+                .unwrap_or(&prev)
+                .clone();
+            frame.gif_time_sec = Some(elapsed + offset);
+            frame.clip_index = Some(clip_idx);
+            if !emit(frame) {
+                return Ok(false);
+            }
+        }
+        elapsed += end - start;
+    }
+    Ok(true)
+}
+
 fn build_gif_cache(
     s: &mut OpenSession,
     gs: &mut GifPlayState,
@@ -490,231 +570,35 @@ fn build_gif_cache(
     ctx: &egui::Context,
     seek_gen: u64,
 ) -> bool {
-    let fps = gs.fps.max(1);
-    let step = 1.0 / (fps as f64);
-    let total_secs: f64 = gs
-        .clips
-        .iter()
-        .map(|c| ((c.end_us - c.start_us).max(0) as f64) / 1_000_000.0)
-        .sum();
-    let est_total = (total_secs * fps as f64).ceil().max(1.0) as usize;
-
+    let est_total: u64 = gs.rate.counts(gs.clips.iter().copied()).sum();
     gs.cache.clear();
-    let mut cache_bytes = 0usize;
-    let mut gif_time = 0.0_f64;
-
     let _ = evt_tx.send(DecoderEvent::GifCaching { progress: 0.0 });
     ctx.request_repaint();
-
-    for (clip_idx, clip) in gs.clips.iter().enumerate() {
+    let result = sample_sequence(s, &gs.clips, gs.rate, 0.0, seek_gen, |frame| {
         if cmd_seq.load(Ordering::Relaxed) != start_cmd_seq {
             return false;
         }
-        let start = (clip.start_us as f64 / 1_000_000.0).clamp(0.0, s.meta.duration.max(0.0));
-        let end = (clip.end_us as f64 / 1_000_000.0).clamp(start, s.meta.duration.max(0.0));
-        if end - start < 0.05 {
-            continue;
+        gs.cache.push(frame);
+        if gs.cache.len().is_multiple_of(12) {
+            let progress = gs.cache.len() as f32 / est_total as f32;
+            let _ = evt_tx.send(DecoderEvent::GifCaching { progress });
+            ctx.request_repaint();
         }
-
-        let Ok(first) = s.seek_to_scaled(start, gs.preview_max_w, seek_gen) else {
-            continue;
-        };
-        let mut next_sample = start;
-        let mut prev = first;
-
-        loop {
-            if cmd_seq.load(Ordering::Relaxed) != start_cmd_seq {
-                return false;
-            }
-            if prev.pts_sec >= end || cache_bytes >= GIF_CACHE_MAX_BYTES {
-                // Emit final sample if needed before leaving clip.
-                if next_sample < end - 0.0001 && cache_bytes + prev.pixels.len() <= GIF_CACHE_MAX_BYTES {
-                    cache_bytes += prev.pixels.len();
-                    gs.cache.push(DecodedFrame {
-                        width: prev.width,
-                        height: prev.height,
-                        pixels: Arc::clone(&prev.pixels),
-                        pts_sec: prev.pts_sec,
-                        gif_time_sec: Some(gif_time),
-                        clip_index: Some(clip_idx),
-                        seek_gen,
-                    });
-                    gif_time += step;
-                }
-                break;
-            }
-
-            let next = match s.next_frame_scaled(gs.preview_max_w, seek_gen) {
-                Ok(Some(f)) => f,
-                Ok(None) | Err(_) => {
-                    if next_sample < end - 0.0001
-                        && cache_bytes + prev.pixels.len() <= GIF_CACHE_MAX_BYTES
-                    {
-                        cache_bytes += prev.pixels.len();
-                        gs.cache.push(DecodedFrame {
-                            width: prev.width,
-                            height: prev.height,
-                            pixels: Arc::clone(&prev.pixels),
-                            pts_sec: prev.pts_sec,
-                            gif_time_sec: Some(gif_time),
-                            clip_index: Some(clip_idx),
-                            seek_gen,
-                        });
-                        gif_time += step;
-                    }
-                    break;
-                }
-            };
-
-            // Choose whichever frame (prev or next) is CLOSEST to `next_sample`
-            // so frame timing stays as smooth and even as possible.
-            while next_sample < end - 0.0001 && next_sample <= next.pts_sec {
-                let d_prev = (next_sample - prev.pts_sec).abs();
-                let d_next = (next.pts_sec - next_sample).abs();
-                let chosen = if d_prev <= d_next { &prev } else { &next };
-                let bytes = chosen.pixels.len();
-                if cache_bytes + bytes > GIF_CACHE_MAX_BYTES {
-                    break;
-                }
-                cache_bytes += bytes;
-                gs.cache.push(DecodedFrame {
-                    width: chosen.width,
-                    height: chosen.height,
-                    pixels: Arc::clone(&chosen.pixels),
-                    pts_sec: chosen.pts_sec,
-                    gif_time_sec: Some(gif_time),
-                    clip_index: Some(clip_idx),
-                    seek_gen,
-                });
-                gif_time += step;
-                next_sample += step;
-            }
-
-            if gs.cache.len() % 6 == 0 {
-                let prog = (gs.cache.len() as f32 / est_total as f32).clamp(0.0, 0.99);
-                let _ = evt_tx.send(DecoderEvent::GifCaching { progress: prog });
-                ctx.request_repaint();
-            }
-
-            prev = next;
-        }
+        true
+    });
+    if cmd_seq.load(Ordering::Relaxed) != start_cmd_seq || matches!(result, Ok(false)) {
+        gs.cache.clear();
+        return false;
     }
-
-    gs.cache_ready = true;
-    gs.cache_index = 0;
-    gs.direction = 1;
-    gs.playback_order_idx = 0;
-    gs.play_anchor_wall = Instant::now();
-    gs.play_anchor_step = 0;
+    if let Err(error) = result {
+        gs.cache.clear();
+        let _ = evt_tx.send(DecoderEvent::Error(error));
+    }
+    gs.cache_ready = !gs.cache.is_empty();
+    gs.restart(gs.start_time);
     let _ = evt_tx.send(DecoderEvent::GifCacheReady);
     ctx.request_repaint();
     true
-}
-
-fn spawn_thumbnail_worker(
-    path: PathBuf,
-    meta: VideoMeta,
-    cancel: Arc<AtomicBool>,
-    evt_tx: Sender<DecoderEvent>,
-    ctx: egui::Context,
-) {
-    let _ = thread::Builder::new()
-        .name("thumb-worker".into())
-        .spawn(move || {
-            if meta.duration <= 0.0 {
-                return;
-            }
-            let Ok((mut ictx, stream_index, mut decoder, _)) = open_video_stream(&path) else {
-                return;
-            };
-            unsafe {
-                (*decoder.as_mut_ptr()).skip_frame = ffmpeg::ffi::AVDiscard::NONKEY;
-            }
-
-            let mut scaler: Option<SwsContext> = None;
-            let mut scaler_cfg = (ffmpeg::format::Pixel::None, 0u32, 0u32, 0u32, 0u32);
-            let mut decoded = VideoFrame::empty();
-
-            for i in 0..THUMB_COUNT {
-                if cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-                let ratio = (i as f64 + 0.5) / (THUMB_COUNT as f64);
-                let target_sec = (ratio * meta.duration).clamp(0.0, meta.duration);
-                if seek_backward(&mut ictx, stream_index, &meta, target_sec).is_err() {
-                    continue;
-                }
-                decoder.flush();
-
-                let mut got = false;
-                for _ in 0..60 {
-                    if cancel.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    match decoder.receive_frame(&mut decoded) {
-                        Ok(()) => {
-                            got = true;
-                            break;
-                        }
-                        Err(ref e) if is_eagain(e) => {}
-                        Err(_) => break,
-                    }
-                    let mut sent = false;
-                    for (stream, pkt) in ictx.packets().flatten() {
-                        if stream.index() == stream_index {
-                            let _ = decoder.send_packet(&pkt);
-                            sent = true;
-                            break;
-                        }
-                    }
-                    if !sent {
-                        break;
-                    }
-                }
-                if !got {
-                    continue;
-                }
-
-                let src_fmt = decoded.format();
-                let src_w = decoded.width();
-                let src_h = decoded.height();
-                let (dst_w, dst_h) = fit_width(src_w, src_h, THUMB_WIDTH);
-                let cfg = (src_fmt, src_w, src_h, dst_w, dst_h);
-                if scaler.is_none() || scaler_cfg != cfg {
-                    if let Ok(sws) = SwsContext::get(
-                        src_fmt,
-                        src_w,
-                        src_h,
-                        ffmpeg::format::Pixel::RGBA,
-                        dst_w,
-                        dst_h,
-                        SwsFlags::FAST_BILINEAR,
-                    ) {
-                        scaler = Some(sws);
-                        scaler_cfg = cfg;
-                    } else {
-                        continue;
-                    }
-                }
-
-                let mut rgba = VideoFrame::empty();
-                if scaler.as_mut().unwrap().run(&decoded, &mut rgba).is_ok() {
-                    let pixels = copy_rgba_packed(&rgba);
-                    if evt_tx
-                        .send(DecoderEvent::Thumbnail(ThumbnailFrame {
-                            index: i,
-                            width: dst_w,
-                            height: dst_h,
-                            pixels,
-                        }))
-                        .is_err()
-                    {
-                        return;
-                    }
-                    ctx.request_repaint();
-                }
-            }
-        });
 }
 
 fn decoder_loop(
@@ -724,7 +608,6 @@ fn decoder_loop(
     latest_seek: Arc<SharedSeek>,
     seek_gen: Arc<AtomicU64>,
     cmd_seq: Arc<AtomicU64>,
-    thumb_cancel_slot: Arc<Mutex<Arc<AtomicBool>>>,
     _playing_flag: Arc<AtomicBool>,
     wake: Arc<WakeState>,
 ) {
@@ -740,35 +623,18 @@ fn decoder_loop(
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 ControlMsg::Open(path) => {
-                    if let Ok(mut guard) = thumb_cancel_slot.lock() {
-                        guard.store(true, Ordering::SeqCst);
-                        *guard = Arc::new(AtomicBool::new(false));
-                    }
                     playing = false;
                     mode = PreviewMode::Source;
                     gif_state = None;
 
                     match OpenSession::open(&path) {
                         Ok(mut s) => {
-                            let meta = s.meta.clone();
-                            let _ = evt_tx.send(DecoderEvent::Opened(meta.clone()));
+                            let _ = evt_tx.send(DecoderEvent::Opened(s.meta.clone()));
                             let sgen = seek_gen.load(Ordering::SeqCst);
                             if let Ok(f) = s.seek_to_scaled(0.0, PREVIEW_MAX_WIDTH, sgen) {
                                 let _ = evt_tx.send(DecoderEvent::Frame(f));
                             }
                             ctx.request_repaint();
-
-                            let cancel = thumb_cancel_slot
-                                .lock()
-                                .map(|g| Arc::clone(&*g))
-                                .unwrap_or_else(|_| Arc::new(AtomicBool::new(false)));
-                            spawn_thumbnail_worker(
-                                path,
-                                meta,
-                                cancel,
-                                evt_tx.clone(),
-                                ctx.clone(),
-                            );
                             session = Some(s);
                         }
                         Err(e) => {
@@ -786,7 +652,9 @@ fn decoder_loop(
                         let res = if delta > 0 {
                             match s.next_frame_scaled(PREVIEW_MAX_WIDTH, sgen) {
                                 Ok(Some(f)) => Ok(f),
-                                Ok(None) => s.seek_to_scaled(s.meta.duration, PREVIEW_MAX_WIDTH, sgen),
+                                Ok(None) => {
+                                    s.seek_to_scaled(s.meta.duration, PREVIEW_MAX_WIDTH, sgen)
+                                }
                                 Err(e) => Err(e),
                             }
                         } else {
@@ -816,7 +684,7 @@ fn decoder_loop(
                 ControlMsg::PlayGif {
                     clips,
                     loop_mode,
-                    fps,
+                    rate,
                     start_gif_time,
                 } => {
                     if !clips.is_empty() {
@@ -824,26 +692,22 @@ fn decoder_loop(
                             mode = PreviewMode::Gif;
                             playing = true;
                             let reuse = gif_state.as_ref().is_some_and(|g| {
-                                g.clips == clips && g.fps == fps.max(1) && g.cache_ready
+                                g.clips == clips && g.rate == rate && g.cache_ready
                             });
                             if reuse {
                                 let gs = gif_state.as_mut().unwrap();
                                 gs.loop_mode = loop_mode;
-                                gs.direction = 1;
-                                let frame_step = 1.0 / (gs.fps as f64);
-                                gs.cache_index = ((start_gif_time / frame_step).round() as usize)
-                                    .min(gs.cache.len().saturating_sub(1));
-                                gs.play_anchor_wall = Instant::now();
-                                gs.play_anchor_step = 0;
-                                gs.playback_order_idx = 0;
+                                gs.restart(start_gif_time);
                             } else {
-                                gif_state = Some(GifPlayState::new(
+                                let mut state = GifPlayState::new(
                                     clips,
                                     loop_mode,
-                                    fps,
+                                    rate,
                                     s.meta.width,
                                     s.meta.height,
-                                ));
+                                );
+                                state.start_time = start_gif_time;
+                                gif_state = Some(state);
                             }
                         }
                     }
@@ -851,13 +715,17 @@ fn decoder_loop(
                 ControlMsg::UpdateGifSettings {
                     clips,
                     loop_mode,
-                    fps,
+                    rate,
                 } => {
                     if let Some(gs) = gif_state.as_mut() {
-                        let needs_rebuild = gs.clips != clips || gs.fps != fps.max(1);
+                        let needs_rebuild = gs.clips != clips || gs.rate != rate;
                         gs.clips = clips;
                         gs.loop_mode = loop_mode;
-                        gs.fps = fps.max(1);
+                        gs.rate = rate;
+                        if !needs_rebuild {
+                            gs.play_anchor_wall = Instant::now();
+                            gs.play_anchor_step = 0;
+                        }
                         if needs_rebuild {
                             if let Some(s) = session.as_ref() {
                                 gs.reset_cache(s.meta.width, s.meta.height);
@@ -866,6 +734,9 @@ fn decoder_loop(
                     }
                 }
                 ControlMsg::Pause => {
+                    if let Some(gs) = &mut gif_state {
+                        gs.stream = None;
+                    }
                     playing = false;
                 }
                 ControlMsg::Shutdown => {
@@ -955,9 +826,13 @@ fn decoder_loop(
                     continue;
                 }
 
-                // Pre-build the full stitched cache at max speed (no sleep) once.
                 let iter_cmd_seq = cmd_seq.load(Ordering::SeqCst);
-                if !gs.cache_ready {
+                if !gs.cache_ready && gs.stream.is_none() && gs.needs_stream() {
+                    gs.start_stream(s.meta.path.clone());
+                    let _ = evt_tx.send(DecoderEvent::GifCacheReady);
+                    ctx.request_repaint();
+                }
+                if !gs.cache_ready && gs.stream.is_none() {
                     let sgen = seek_gen.load(Ordering::SeqCst);
                     if !build_gif_cache(s, gs, &cmd_seq, iter_cmd_seq, &evt_tx, &ctx, sgen) {
                         continue; // interrupted by a new command — handle it immediately
@@ -969,12 +844,17 @@ fn decoder_loop(
                     }
                 }
 
-                // Zero-copy, drift-free locked-FPS playback straight from RAM cache.
-                let frame_step = Duration::from_secs_f64(1.0 / (gs.fps as f64));
+                // Schedule both paths against the same wall clock.
+                let frame_step = Duration::from_secs_f64(1.0 / (gs.rate.fps as f64));
                 let target_wall = gs.play_anchor_wall + frame_step * (gs.play_anchor_step as u32);
                 let now = Instant::now();
                 if target_wall > now {
-                    sleep_until(target_wall.min(now + Duration::from_millis(80)));
+                    // Poll commands during long frame holds, never display a frame early.
+                    if target_wall - now > Duration::from_millis(40) {
+                        thread::sleep(Duration::from_millis(20));
+                        continue;
+                    }
+                    sleep_until(target_wall);
                     if cmd_seq.load(Ordering::Relaxed) != iter_cmd_seq {
                         continue;
                     }
@@ -983,7 +863,34 @@ fn decoder_loop(
                     gs.play_anchor_step = 0;
                 }
 
-                if let Some(frame) = gs.cache.get(gs.cache_index).cloned() {
+                if let Some(stream) = &gs.stream {
+                    match stream.recv_timeout(Duration::from_millis(12)) {
+                        Ok(Ok(mut frame)) => {
+                            if gs.play_anchor_step == 0 {
+                                gs.play_anchor_wall = Instant::now();
+                            }
+                            if cmd_seq.load(Ordering::Relaxed) != iter_cmd_seq {
+                                continue;
+                            }
+                            frame.seek_gen = seek_gen.load(Ordering::SeqCst);
+                            let _ = evt_tx.send(DecoderEvent::Frame(frame));
+                            gs.play_anchor_step += 1;
+                            ctx.request_repaint();
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        error => {
+                            if let Ok(Err(e)) = error {
+                                let _ = evt_tx.send(DecoderEvent::Error(e));
+                            }
+                            playing = false;
+                            let _ = evt_tx.send(DecoderEvent::PlaybackEnded);
+                            ctx.request_repaint();
+                        }
+                    }
+                    continue;
+                }
+                if let Some(mut frame) = gs.cache.get(gs.cache_index).cloned() {
+                    frame.seek_gen = seek_gen.load(Ordering::SeqCst);
                     let _ = evt_tx.send(DecoderEvent::Frame(frame));
                     ctx.request_repaint();
                 }
@@ -1023,7 +930,181 @@ fn decoder_loop(
                         gs.cache_index += 1;
                     }
                 }
-                let _ = gs.playback_order_idx;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_portrait_preview_uses_bounded_buffer() {
+        let clips = vec![ClipRange {
+            id: 1,
+            start_us: 0,
+            end_us: 90_000_000,
+        }];
+        let gs = GifPlayState::new(
+            clips,
+            LoopMode::Forever,
+            Sampling {
+                fps: 60,
+                speed_pct: 100,
+            },
+            1080,
+            1920,
+        );
+        assert!(gs.needs_stream());
+        let (w, h) = fit_width(1080, 1920, PREVIEW_MAX_WIDTH);
+        assert_eq!(w, 1080);
+        assert!(w as usize * h as usize * 4 * gs.buffer_capacity <= GIF_CACHE_MAX_BYTES);
+    }
+
+    #[test]
+    #[ignore = "Set VGS_TEST_AV to the 720p fractional-rate test video"]
+    fn streamed_preview_matches_source_pixels() {
+        crate::media::init_ffmpeg().unwrap();
+        let path = PathBuf::from(std::env::var_os("VGS_TEST_AV").unwrap());
+        let mut s = OpenSession::open(&path).unwrap();
+        let source = s.seek_to_scaled(0.0, PREVIEW_MAX_WIDTH, 0).unwrap();
+        let clips = vec![ClipRange {
+            id: 1,
+            start_us: 0,
+            end_us: 3_800_000,
+        }];
+        let mut gs = GifPlayState::new(
+            clips,
+            LoopMode::Forever,
+            Sampling {
+                fps: 30,
+                speed_pct: 100,
+            },
+            1280,
+            720,
+        );
+        assert!(gs.needs_stream());
+        gs.start_stream(path);
+        let frame = gs
+            .stream
+            .as_ref()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!((frame.width, frame.height), (1280, 720));
+        assert!(frame.pixels == source.pixels);
+    }
+    #[test]
+    #[ignore = "Set VGS_TEST_VIDEO to a 12s, 30 fps test pattern"]
+    fn preview_cadence_cuts_and_eof() {
+        crate::media::init_ffmpeg().unwrap();
+        let path = PathBuf::from(std::env::var_os("VGS_TEST_VIDEO").unwrap());
+        let mut session = OpenSession::open(&path).unwrap();
+        let frame = session.seek_to_scaled(12.0, 320, 0).unwrap();
+        assert!((frame.pts_sec - 11.966667).abs() < 0.001);
+        assert_eq!(frame.pixels.len(), 320 * 180 * 4);
+        let clips = vec![
+            ClipRange {
+                id: 1,
+                start_us: 2_000_000,
+                end_us: 2_500_000,
+            },
+            ClipRange {
+                id: 2,
+                start_us: 11_500_000,
+                end_us: 12_000_000,
+            },
+        ];
+        let (tx, _rx) = mpsc::channel();
+        let ctx = egui::Context::default();
+        for fps in [1, 30, 60] {
+            let mut gs = GifPlayState::new(
+                clips.clone(),
+                LoopMode::Once,
+                Sampling {
+                    fps,
+                    speed_pct: 100,
+                },
+                640,
+                360,
+            );
+            assert!(build_gif_cache(
+                &mut session,
+                &mut gs,
+                &AtomicU64::new(0),
+                0,
+                &tx,
+                &ctx,
+                0
+            ));
+            assert_eq!(gs.cache.len(), fps.max(2) as usize);
+            assert_eq!(gs.cache.last().unwrap().clip_index, Some(1));
+            if fps == 30 {
+                for (i, frame) in gs.cache.iter().enumerate() {
+                    let expected = if i < 15 { 2.0 } else { 11.5 } + (i % 15) as f64 / 30.0;
+                    assert!((frame.pts_sec - expected).abs() < 0.001);
+                }
+            }
+        }
+        for (speed_pct, frames) in [(25, 80), (50, 40), (200, 10)] {
+            let mut gs = GifPlayState::new(
+                clips.clone(),
+                LoopMode::Once,
+                Sampling { fps: 20, speed_pct },
+                640,
+                360,
+            );
+            assert!(build_gif_cache(
+                &mut session,
+                &mut gs,
+                &AtomicU64::new(0),
+                0,
+                &tx,
+                &ctx,
+                0
+            ));
+            assert_eq!(gs.cache.len(), frames);
+            assert_eq!(gs.cache[frames / 2].gif_time_sec, Some(0.5));
+            assert_eq!(gs.cache[frames / 2].clip_index, Some(1));
+        }
+        let engine = VideoEngine::new(ctx);
+        engine.open(path);
+        engine.play_gif(
+            clips,
+            LoopMode::Once,
+            Sampling {
+                fps: 1,
+                speed_pct: 100,
+            },
+            0.0,
+        );
+        let mut times = Vec::new();
+        loop {
+            let event = engine.evt_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            match event {
+                DecoderEvent::Frame(f) if f.gif_time_sec.is_some() => times.push(Instant::now()),
+                DecoderEvent::PlaybackEnded => break,
+                DecoderEvent::Error(e) => panic!("{e}"),
+                _ => {}
+            }
+        }
+        assert_eq!(times.len(), 2);
+        assert!((times[1] - times[0]).as_secs_f64() >= 0.9);
+        engine.play_source();
+        engine.pause();
+        engine.seek(6.5);
+        let generation = engine.seek(7.0);
+        loop {
+            match engine.evt_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                DecoderEvent::Frame(frame) if frame.seek_gen == generation => {
+                    assert!((frame.pts_sec - 7.0).abs() < 0.001);
+                    assert!(frame.gif_time_sec.is_none());
+                    break;
+                }
+                DecoderEvent::Error(e) => panic!("{e}"),
+                _ => {}
             }
         }
     }
