@@ -65,6 +65,14 @@ fn parse_preference(raw: &str) -> Option<Theme> {
     }
 }
 
+pub(super) fn choose(ctx: &egui::Context, mode: ThemePreference) {
+    if mode == ThemePreference::System {
+        follow_system(ctx);
+    } else {
+        ctx.set_theme(mode);
+    }
+}
+
 pub(super) fn menu(ui: &mut egui::Ui, ctx: &egui::Context) {
     let icon = if ctx.theme() == Theme::Dark {
         Icon::Moon
@@ -81,11 +89,7 @@ pub(super) fn menu(ui: &mut egui::Ui, ctx: &egui::Context) {
                 (ThemePreference::Dark, "Dark"),
             ] {
                 if ui.selectable_label(current == mode, label).clicked() {
-                    if mode == ThemePreference::System {
-                        follow_system(ctx);
-                    } else {
-                        ctx.set_theme(mode);
-                    }
+                    choose(ctx, mode);
                     ui.close();
                 }
             }

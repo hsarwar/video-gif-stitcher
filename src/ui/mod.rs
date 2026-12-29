@@ -1,6 +1,8 @@
 mod crop;
+mod edits;
 mod filmstrip;
 mod icons;
+mod prefs;
 mod review;
 use icons::Icon;
 mod save;
@@ -20,6 +22,7 @@ use eframe::egui::{
 
 use crate::media::decoder::{DecoderEvent, VideoEngine};
 use crate::media::exporter::{ExportEvent, ExportJob};
+use crate::media::video::Format;
 use crate::media::{VideoMeta, init_ffmpeg};
 use crate::state::{
     CLIP_COLORS, Clip, ClipRange, ExportSettings, LoopMode, MIN_CLIP, PreviewMode, Sampling, Sheet,
@@ -50,10 +53,17 @@ pub struct StitcherApp {
     next_clip_id: u64,
     selected_clip_id: Option<u64>,
     pending_in: Option<f64>,
+    /// Clips picked for deletion, separate from the clip at the playhead.
+    selection: std::collections::BTreeSet<u64>,
+    select_anchor: Option<u64>,
+    undo: Vec<edits::Undo>,
 
     settings: ExportSettings,
     crop_editor: Option<crop::Editor>,
     custom_size: bool,
+    video_format: Format,
+    video_audio: bool,
+    prefs: prefs::Store,
     last_export_dir: Option<PathBuf>,
     gif_dir: Option<PathBuf>,
 
@@ -89,12 +99,15 @@ pub struct StitcherApp {
 
     // Toast
     toast: Option<(String, Instant)>,
+    toast_undo: bool,
     fatal_error: Option<String>,
 }
 
 impl StitcherApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        Self::from_context(&cc.egui_ctx)
+        let mut app = Self::from_context(&cc.egui_ctx);
+        app.restore_prefs(&cc.egui_ctx);
+        app
     }
 
     fn from_context(ctx: &egui::Context) -> Self {
@@ -123,9 +136,15 @@ impl StitcherApp {
             next_clip_id: 1,
             selected_clip_id: None,
             pending_in: None,
+            selection: Default::default(),
+            select_anchor: None,
+            undo: Vec::new(),
             settings: ExportSettings::default(),
             crop_editor: None,
             custom_size: false,
+            video_format: Format::Mp4,
+            video_audio: true,
+            prefs: Default::default(),
             last_export_dir: save::load_last_export_dir(),
             gif_dir: save::gif_folder(),
             add_start_text: String::new(),
@@ -149,12 +168,14 @@ impl StitcherApp {
             export_modal: None,
             video_dialog: None,
             toast: None,
+            toast_undo: false,
             fatal_error,
         }
     }
 
     pub fn show_toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), Instant::now() + Duration::from_secs(2)));
+        self.toast_undo = false;
     }
 
     pub fn open_video_dialog(&mut self) {
@@ -177,6 +198,9 @@ impl StitcherApp {
         self.clips.clear();
         self.edit_buffers.clear();
         self.selected_clip_id = None;
+        self.selection.clear();
+        self.select_anchor = None;
+        self.undo.clear();
         self.form_msg.clear();
         self.filmstrip = Default::default();
         self.preview_tex = None;
@@ -339,10 +363,8 @@ impl StitcherApp {
         };
         self.pause_for_edit();
         self.pending_in = None;
+        let removed = self.take_clips(|_| replace);
         if replace {
-            self.clips.clear();
-            self.edit_buffers.clear();
-            self.dragging_clip_id = None;
             self.gif_time = 0.0;
         }
         let first = self.clips.len();
@@ -355,6 +377,9 @@ impl StitcherApp {
         self.jump_to_time(start);
         let n = self.auto_count;
         self.show_toast(format!("Added {n} clip{}", if n == 1 { "" } else { "s" }));
+        let added = self.clips[first..].iter().map(|c| c.id).collect();
+        let message = format!("Replaced {} clips with {n} new", removed.len());
+        self.offer_undo(removed, added, message);
     }
 
     fn adjust_clip_end(&mut self, delta: f64) {
@@ -395,22 +420,6 @@ impl StitcherApp {
         }
         self.pending_in = None;
         self.jump_to_time(end);
-    }
-
-    pub fn remove_clip(&mut self, id: u64) {
-        self.clips.retain(|c| c.id != id);
-        self.edit_buffers.remove(&id);
-        if self.selected_clip_id == Some(id) {
-            self.selected_clip_id = self.clips.first().map(|c| c.id);
-        }
-        let total = total_clip_duration(&self.clips);
-        if self.gif_time > total {
-            self.gif_time = 0.0;
-        }
-        if self.clips.is_empty() && self.mode == PreviewMode::Gif {
-            self.pause_for_edit();
-        }
-        self.sync_gif_settings_to_engine();
     }
 
     pub fn jump_to_clip(&mut self, clip_id: u64) {
@@ -716,6 +725,21 @@ impl StitcherApp {
 
         if ctx.egui_wants_keyboard_input() {
             return;
+        }
+
+        let (undo, delete, escape) = ctx.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z),
+                i.key_pressed(egui::Key::Delete),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        if undo {
+            self.undo_delete();
+        } else if delete {
+            self.delete_selected();
+        } else if escape {
+            self.selection.clear();
         }
 
         let (space, key_i, key_o, left, right) = ctx.input(|i| {
@@ -1210,15 +1234,21 @@ impl StitcherApp {
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(200));
+        let undo = self.toast_undo && !self.modal_open();
         egui::Area::new(egui::Id::unique("toast"))
             .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -24.0))
             .order(egui::Order::Foreground)
-            .interactable(false)
+            .interactable(undo)
             .show(ctx, |ui| {
                 Frame::popup(ui.style())
                     .inner_margin(Margin::symmetric(12, 6))
                     .show(ui, |ui| {
-                        ui.label(msg);
+                        ui.horizontal(|ui| {
+                            ui.label(msg);
+                            if undo && ui.button("Undo").on_hover_text("Ctrl+Z").clicked() {
+                                self.undo_delete();
+                            }
+                        });
                     });
             });
     }
@@ -1253,6 +1283,7 @@ impl eframe::App for StitcherApp {
             self.render_export_modal(&ctx);
         }
         self.render_toast(&ctx);
+        self.save_prefs(&ctx);
     }
 }
 
@@ -1446,7 +1477,7 @@ mod tests {
         render(&mut app, vec![]);
         let before = render(&mut app, vec![]);
         let clear = find(&before, "Clear all");
-        let hint = find(&before, "Drag the handle");
+        let hint = find(&before, "Drag to reorder");
         let card = find(&before, "Clip 3 ");
         assert!(clear.y < find(&before, "Clip 1 ").y && (hint.y - clear.y).abs() < 5.0);
         render(
@@ -1464,7 +1495,7 @@ mod tests {
         );
         let after = render(&mut app, vec![]);
         assert!(find(&after, "Clip 3 ").y < card.y);
-        assert_eq!(find(&after, "Drag the handle"), hint);
+        assert_eq!(find(&after, "Drag to reorder"), hint);
         assert_eq!(find(&after, "Clear all"), clear);
         render(&mut app, vec![egui::Event::PointerMoved(clear)]);
         for pressed in [true, false] {
@@ -1499,6 +1530,237 @@ mod tests {
         app.adjust_clip_end(-0.5);
         assert!((app.clips[1].duration() - MIN_CLIP).abs() < 1e-6);
         assert_eq!(app.current_time, app.clips[1].end);
+    }
+
+    #[test]
+    fn several_clips_delete_together_and_undo() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        app.auto_count = 6;
+        app.auto_cut(false);
+        let render = |app: &mut StitcherApp, mut events: Vec<egui::Event>, modifiers| {
+            events.insert(0, egui::Event::ModifiersChanged(modifiers));
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1360.0, 860.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    app.handle_shortcuts_and_drops(ui.ctx());
+                    app.render_timeline(ui);
+                    app.render_sidebar(ui);
+                    app.render_toast(ui.ctx());
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let find = |out: &egui::FullOutput, label: &str| {
+            out.shapes.iter().rev().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().starts_with(label) => {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()).center())
+                }
+                _ => None,
+            })
+        };
+        let click = |app: &mut StitcherApp, pos, modifiers| {
+            render(app, vec![egui::Event::PointerMoved(pos)], modifiers);
+            for pressed in [true, false] {
+                let button = egui::PointerButton::Primary;
+                render(
+                    app,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button,
+                        pressed,
+                        modifiers,
+                    }],
+                    modifiers,
+                );
+            }
+            render(app, vec![], egui::Modifiers::NONE)
+        };
+        let press = |app: &mut StitcherApp, key, modifiers| {
+            let event = |pressed| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            };
+            render(app, vec![event(true), event(false)], modifiers);
+            render(app, vec![], egui::Modifiers::NONE)
+        };
+        let ids = |app: &StitcherApp| app.clips.iter().map(|c| c.id).collect::<Vec<_>>();
+        let picked = |app: &StitcherApp| app.selection.iter().copied().collect::<Vec<_>>();
+        let none = egui::Modifiers::NONE;
+        let ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+        let all = ids(&app);
+        render(&mut app, vec![], none);
+        let out = render(&mut app, vec![], none);
+        let card = |label| find(&out, label).unwrap();
+
+        // Clicking a time box with Ctrl held selects its card.
+        let second = card("Clip 2  ·");
+        let time = app.current_time;
+        click(&mut app, second + Vec2::new(0.0, 32.0), ctrl);
+        let shown = click(&mut app, card("Clip 4  ·"), ctrl);
+        assert_eq!(picked(&app), [all[1], all[3]]);
+        assert_eq!(app.current_time, time, "selecting does not jump");
+        assert!(find(&shown, "2 selected").is_some());
+        click(&mut app, second, ctrl);
+        assert_eq!(picked(&app), [all[3]]);
+        press(&mut app, egui::Key::Escape, none);
+        assert!(app.selection.is_empty());
+
+        // The empty part of a card jumps to its clip. Its controls do not.
+        let empty = Vec2::new(130.0, 0.0);
+        click(&mut app, card("Clip 4  ·") + empty, none);
+        assert_eq!(app.current_time, app.clips[3].start);
+        click(&mut app, second + Vec2::new(0.0, 32.0), none);
+        assert_eq!(
+            app.current_time, app.clips[3].start,
+            "typing a time stays put"
+        );
+        click(&mut app, card("Clip 1  ·") + empty, none);
+        assert_eq!(app.current_time, time);
+        assert!(app.selection.is_empty());
+
+        // A fast Ctrl+click: every event lands in one frame and Ctrl is already up.
+        let quick = |app: &mut StitcherApp, pos| {
+            let mut events = vec![egui::Event::PointerMoved(pos)];
+            events.extend([true, false].map(|pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: ctrl,
+            }));
+            render(app, events, none);
+            render(app, vec![], none);
+        };
+        quick(&mut app, second);
+        quick(&mut app, card("Clip 4  ·") + Vec2::new(0.0, 32.0));
+        quick(&mut app, second + Vec2::new(238.0, 0.0)); // on its trash can
+        assert_eq!(app.clips.len(), 6);
+        assert_eq!(picked(&app), [all[3]]);
+        let strip = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Clip 6" => Some(t.pos),
+                _ => None,
+            })
+            .next()
+            .unwrap();
+        quick(&mut app, strip + Vec2::splat(4.0));
+        assert_eq!(picked(&app), [all[3], all[5]]);
+        assert_eq!(app.current_time, time);
+        press(&mut app, egui::Key::Escape, none);
+
+        // A plain click is the start of a Shift range.
+        click(&mut app, second, none);
+        click(&mut app, card("Clip 4  ·"), egui::Modifiers::SHIFT);
+        assert_eq!(picked(&app), all[1..4]);
+        press(&mut app, egui::Key::Delete, none);
+        assert_eq!(ids(&app), [all[0], all[4], all[5]]);
+        assert!(app.selection.is_empty());
+
+        // A clip made after the delete survives the undo.
+        app.insert_clip(0.0, 1.0);
+        let new = app.clips[3].id;
+        press(&mut app, egui::Key::Z, ctrl);
+        let mut expected = all.clone();
+        expected.push(new);
+        assert_eq!(ids(&app), expected);
+        assert_eq!(app.edit_buffers.len(), 7);
+
+        // The Undo button works and does not click the strip beneath it.
+        app.current_time = 0.0;
+        app.auto_cut(true);
+        assert_eq!(app.clips.len(), 6);
+        let time = app.current_time;
+        render(&mut app, vec![], none);
+        let out = render(&mut app, vec![], none);
+        click(&mut app, find(&out, "Undo").unwrap(), none);
+        assert_eq!(ids(&app), expected);
+        assert_eq!(app.current_time, time);
+
+        // Delete does nothing without a selection, or while typing a time.
+        press(&mut app, egui::Key::Delete, none);
+        assert_eq!(app.clips.len(), 7);
+        app.selection.insert(all[0]);
+        click(&mut app, second + Vec2::new(0.0, 32.0), none);
+        app.selection.insert(all[0]);
+        press(&mut app, egui::Key::Delete, none);
+        assert_eq!(app.clips.len(), 7);
+
+        app.delete_clips(|_| true);
+        assert!(app.clips.is_empty() && app.selected_clip_id.is_none());
+        app.undo_delete();
+        assert_eq!(ids(&app), expected);
+    }
+
+    #[test]
+    fn settings_survive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new").join("settings.txt");
+        let start = || {
+            let ctx = egui::Context::default();
+            let mut app = StitcherApp::from_context(&ctx);
+            app.load_prefs(&ctx, Some(path.clone()));
+            (ctx, app)
+        };
+        let (ctx, mut first) = start();
+        first.save_prefs(&ctx);
+        assert!(!path.exists(), "nothing to save yet");
+        first.settings = ExportSettings {
+            width: 320,
+            fps: 24,
+            loop_mode: LoopMode::PingPong,
+            quality: crate::state::QualityPreset::High,
+            crop: None,
+            speed_pct: 150,
+            target_kb: 2500,
+            stamp: Some(crate::state::Corner::BottomRight),
+            sheet: Some(Sheet { cols: 4, rows: 2 }),
+        };
+        let expected = first.settings;
+        first.custom_size = true;
+        (first.cut_length, first.auto_count) = (1.25, 12);
+        (first.video_format, first.video_audio) = (Format::Lossless, false);
+        ctx.set_theme(Theme::Dark);
+        // A crop belongs to one video, so it is not remembered.
+        first.settings.crop = Some(crate::state::Crop::full(10, 10));
+        first.save_prefs(&ctx);
+
+        let (ctx, mut second) = start();
+        assert_eq!(second.settings, expected);
+        assert!(second.custom_size && !second.video_audio);
+        assert_eq!((second.cut_length, second.auto_count), (1.25, 12));
+        assert_eq!(second.video_format, Format::Lossless);
+        assert_eq!(
+            ctx.options(|o| o.theme_preference),
+            egui::ThemePreference::Dark
+        );
+        // Turning options off is remembered too.
+        (second.settings.sheet, second.settings.stamp) = (None, None);
+        second.save_prefs(&ctx);
+        let (_, third) = start();
+        assert_eq!((third.settings.sheet, third.settings.stamp), (None, None));
+
+        std::fs::write(
+            &path,
+            "fps=0\nwidth=77\nspeed=x\ncut_length=NaN\ncontact_sheet=0x99\nauto_cut_sections=9999\njunk\nold=1\nquality=High\n",
+        )
+        .unwrap();
+        let (_, damaged) = start();
+        let defaults = ExportSettings {
+            quality: crate::state::QualityPreset::High,
+            ..Default::default()
+        };
+        assert_eq!(damaged.settings, defaults);
+        assert_eq!((damaged.cut_length, damaged.auto_count), (0.5, 9));
     }
 
     #[test]

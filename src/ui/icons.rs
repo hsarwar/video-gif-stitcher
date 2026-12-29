@@ -8,7 +8,6 @@ pub(super) enum Icon {
     Next,
     Grip,
     Trash,
-    Jump,
     Sun,
     Moon,
     Restart,
@@ -231,15 +230,6 @@ fn paint_button(
             for x in [-1.5, 1.5] {
                 line(p(x, -1.5), p(x, 3.5));
             }
-        }
-        // An arrow running back to the clip's start edge.
-        Icon::Jump => {
-            line(p(-6.5, -6.0), p(-6.5, 6.0));
-            line(p(-3.0, 0.0), p(6.5, 0.0));
-            pen.add(egui::Shape::line(
-                vec![p(1.2, -4.2), p(-3.0, 0.0), p(1.2, 4.2)],
-                stroke,
-            ));
         }
         Icon::Sun => {
             pen.circle_stroke(center, 3.3, stroke);

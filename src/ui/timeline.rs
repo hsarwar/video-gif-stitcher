@@ -561,8 +561,16 @@ impl StitcherApp {
                                 Pos2::new(x, bar_rect.top() + 2.0),
                                 Vec2::new(w, bar_rect.height() - 4.0),
                             );
+                            // While selecting, fade the clips that are not selected.
+                            let picked =
+                                self.selection.is_empty() || self.selection.contains(&clip.id);
+                            let fill = if picked {
+                                clip.color
+                            } else {
+                                clip.color.gamma_multiply(0.3)
+                            };
                             ui.painter()
-                                .rect_filled(seg, CornerRadius::same(3), clip.color);
+                                .rect_filled(seg, CornerRadius::same(3), fill);
                             if self.selected_clip_id == Some(clip.id) {
                                 ui.painter().rect_stroke(
                                     seg,
@@ -571,7 +579,11 @@ impl StitcherApp {
                                     egui::StrokeKind::Inside,
                                 );
                             }
-                            let fg = Color32::from_rgb(0x0e, 0x10, 0x15);
+                            let fg = if picked {
+                                Color32::from_rgb(0x0e, 0x10, 0x15)
+                            } else {
+                                visuals.weak_text_color()
+                            };
                             if w > 18.0 {
                                 let label = if w > 50.0 {
                                     format!("Clip {}", idx + 1)
@@ -597,7 +609,8 @@ impl StitcherApp {
                             }
                             if clicked {
                                 if let Some(p) = pointer_pos {
-                                    if seg.contains(p) {
+                                    // The Undo message can cover this strip.
+                                    if seg.contains(p) && ui.rect_contains_pointer(seg) {
                                         jump_clip = Some(clip.id);
                                     }
                                 }
@@ -612,7 +625,8 @@ impl StitcherApp {
                 });
 
                 if let Some(cid) = jump_clip {
-                    self.jump_to_clip(cid);
+                    let modifiers = super::edits::click_modifiers(ui);
+                    self.click_clip(cid, modifiers);
                 }
             });
     }

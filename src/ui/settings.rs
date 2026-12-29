@@ -94,7 +94,7 @@ pub(super) fn edit_box(ui: &mut Ui, salt: &str, shown: String, width: f32) -> Op
 
 pub(super) fn count_box(ui: &mut Ui, salt: &str, value: &mut u32, max: u32) {
     if let Some(n) =
-        edit_box(ui, salt, value.to_string(), 24.0).and_then(|text| text.trim().parse::<u32>().ok())
+        edit_box(ui, salt, value.to_string(), 34.0).and_then(|text| text.trim().parse::<u32>().ok())
     {
         *value = n.clamp(1, max);
     }
@@ -167,7 +167,7 @@ pub(super) fn configure(
                 .width(98.0)
                 .selected_text(label(s.width.min(max_w)))
                 .show_ui(ui, |ui| {
-                    for w in [0, 240, 320, 480, 640, 720, 960, 1280, 1600, 1920] {
+                    for w in super::prefs::WIDTHS {
                         if w <= max_w && (w <= 1280 || s.sheet.is_some()) {
                             ui.selectable_value(&mut s.width, w, label(w));
                         }

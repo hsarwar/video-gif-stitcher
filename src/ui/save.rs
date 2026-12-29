@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 const GIF_DIR: &str = "gif_folder.txt";
 const LAST_DIR: &str = "last_export_dir.txt";
 
-fn config_path(name: &str) -> Option<PathBuf> {
+pub(super) fn config_path(name: &str) -> Option<PathBuf> {
     let base = if cfg!(windows) {
         std::env::var_os("APPDATA")
             .or_else(|| std::env::var_os("LOCALAPPDATA"))

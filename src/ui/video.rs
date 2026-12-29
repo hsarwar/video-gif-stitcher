@@ -19,8 +19,8 @@ impl StitcherApp {
             self.toggle_play();
         }
         self.video_dialog = Some(Dialog {
-            format: Format::Mp4,
-            audio: true,
+            format: self.video_format,
+            audio: self.video_audio,
             job: None,
             error: None,
             saved: None,
@@ -103,6 +103,7 @@ impl StitcherApp {
                 });
             }
         });
+        (self.video_format, self.video_audio) = (state.format, state.audio);
         if close || (state.job.is_none() && response.should_close()) {
             return;
         }
