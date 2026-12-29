@@ -67,6 +67,12 @@ impl StitcherApp {
                     });
                 });
 
+                if !Self::auto_cut_in_bar(ui.ctx()) {
+                    Frame::group(ui.style()).show(ui, |ui| {
+                        ui.horizontal(|ui| self.auto_cut_controls(ui));
+                    });
+                }
+
                 if !self.form_msg.is_empty() {
                     ui.colored_label(ui.visuals().error_fg_color, &self.form_msg);
                 }
@@ -97,7 +103,7 @@ impl StitcherApp {
                             ui.vertical_centered(|ui| {
                                 ui.add_space(12.0);
                                 ui.weak(
-                                    "Press +0.5s to start a clip.\nFor a custom range, mark the start with I and the end with O.",
+                                    "Press the blue + button to start a clip,\nor use Auto cut for the whole video.\nFor a custom range, mark the start with I and the end with O.",
                                 );
                                 ui.add_space(12.0);
                             });
@@ -159,11 +165,7 @@ impl StitcherApp {
                                             if icons::button(ui,true,Icon::Trash,"Remove clip").clicked() {
                                                 action_remove = Some(clip.id);
                                             }
-                                            if ui
-                                                .small_button("Jump")
-                                                .on_hover_text("Jump playhead to clip start")
-                                                .clicked()
-                                            {
+                                            if icons::button(ui,true,Icon::Jump,"Jump to clip start").clicked() {
                                                 action_jump = Some(clip.id);
                                             }
                                         });

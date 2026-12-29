@@ -23,8 +23,8 @@ use crate::media::exporter::{ExportEvent, ExportJob};
 use crate::media::{VideoMeta, init_ffmpeg};
 use crate::state::{
     CLIP_COLORS, Clip, ClipRange, ExportSettings, LoopMode, MIN_CLIP, PreviewMode, Sampling, Sheet,
-    clip_at, edit_time, fmt_time, half_second_range, map_gif_time_to_source, total_clip_duration,
-    with_alpha,
+    adjusted_range, clip_at, edit_time, fmt_time, map_gif_time_to_source, parse_time_input,
+    step_length, total_clip_duration, uniform_ranges, with_alpha,
 };
 
 enum ExportStage {
@@ -60,6 +60,8 @@ pub struct StitcherApp {
     // Manual add range form state
     add_start_text: String,
     add_end_text: String,
+    auto_count: u32,
+    cut_length: f64,
     form_msg: String,
 
     // Inline clip edit buffers keyed by clip id
@@ -78,7 +80,7 @@ pub struct StitcherApp {
     follow_playhead: bool,
     timeline_offset: f32,
     pinned_seek: Option<u64>,
-    held_adjustment: Option<(bool, Instant)>,
+    held_adjustment: Option<(f64, Instant)>,
 
     // Export state
     export_job: Option<ExportJob>,
@@ -128,6 +130,8 @@ impl StitcherApp {
             gif_dir: save::gif_folder(),
             add_start_text: String::new(),
             add_end_text: String::new(),
+            auto_count: 9,
+            cut_length: 0.5,
             form_msg: String::new(),
             edit_buffers: std::collections::HashMap::new(),
             dragging_clip_id: None,
@@ -255,17 +259,115 @@ impl StitcherApp {
         self.gif_caching_progress = None;
     }
 
-    fn adjust_half_second(&mut self, extend: bool) {
+    /// The bar under the video holds Auto cut unless the window is too narrow.
+    /// Then it moves to the sidebar, so the time and cut buttons always fit.
+    fn auto_cut_in_bar(ctx: &egui::Context) -> bool {
+        ctx.content_rect().width() >= 1290.0
+    }
+
+    fn auto_cut_controls(&mut self, ui: &mut egui::Ui) {
+        let order = if ui.layout().prefer_right_to_left() {
+            [2, 1, 0]
+        } else {
+            [0, 1, 2]
+        };
+        for part in order {
+            match part {
+                0 => self.auto_cut_button(ui),
+                1 => settings::count_box(
+                    ui,
+                    "auto_count",
+                    &mut self.auto_count,
+                    crate::state::MAX_AUTO_CLIPS,
+                ),
+                _ => {
+                    ui.label("sections");
+                }
+            }
+        }
+    }
+
+    fn auto_cut_button(&mut self, ui: &mut egui::Ui) {
+        let count = self.auto_count;
+        let old = self.clips.len();
+        let response = icons::scissor_button(
+            ui,
+            self.meta.is_some(),
+            false,
+            icons::Badge::Auto,
+            "Auto cut",
+        )
+        .on_hover_text(format!(
+            "Cut {count} sections of {}s, spread evenly across the video",
+            self.cut_length
+        ));
+        let mut replace = None;
+        if old == 0 {
+            if response.clicked() {
+                replace = Some(false);
+            }
+        } else {
+            // Never drop existing clips on a single click.
+            egui::Popup::menu(&response).show(|ui| {
+                if ui
+                    .button(format!("Replace all {old} with {count} new"))
+                    .clicked()
+                {
+                    replace = Some(true);
+                }
+                if ui.button(format!("Keep {old} and add {count}")).clicked() {
+                    replace = Some(false);
+                }
+            });
+        }
+        if let Some(replace) = replace {
+            self.auto_cut(replace);
+        }
+    }
+
+    /// Cut equal clips evenly across the whole video.
+    fn auto_cut(&mut self, replace: bool) {
+        let Some(duration) = self.meta.as_ref().map(|m| m.duration) else {
+            return;
+        };
+        let ranges = match uniform_ranges(duration, self.cut_length, self.auto_count) {
+            Ok(ranges) => ranges,
+            Err(msg) => {
+                self.show_toast(msg);
+                return;
+            }
+        };
+        self.pause_for_edit();
+        self.pending_in = None;
+        if replace {
+            self.clips.clear();
+            self.edit_buffers.clear();
+            self.dragging_clip_id = None;
+            self.gif_time = 0.0;
+        }
+        let first = self.clips.len();
+        for (start, end) in ranges {
+            self.insert_clip(start, end);
+        }
+        let clip = &self.clips[first];
+        let start = clip.start;
+        self.selected_clip_id = Some(clip.id);
+        self.jump_to_time(start);
+        let n = self.auto_count;
+        self.show_toast(format!("Added {n} clip{}", if n == 1 { "" } else { "s" }));
+    }
+
+    fn adjust_clip_end(&mut self, delta: f64) {
         let Some(duration) = self.meta.as_ref().map(|m| m.duration) else {
             return;
         };
         self.pause_for_edit();
         let idx = clip_at(&self.clips, self.current_time, self.selected_clip_id);
-        let range = half_second_range(
+        let range = adjusted_range(
             idx.map(|i| &self.clips[i]),
             self.current_time,
             duration,
-            extend,
+            delta,
         );
         let (start, end) = match range {
             Ok(range) => range,
@@ -282,7 +384,7 @@ impl StitcherApp {
             self.edit_buffers
                 .insert(clip.id, (edit_time(start), edit_time(end)));
             if unchanged {
-                self.show_toast(if extend {
+                self.show_toast(if delta > 0.0 {
                     "End of video"
                 } else {
                     "Minimum clip length is 0.2s"
@@ -857,46 +959,66 @@ impl StitcherApp {
             } else {
                 format!("{} / {}", fmt_time(self.current_time), fmt_time(duration))
             };
-            ui.monospace(timecode);
+            // Leave room for the cut buttons in a small window.
+            let short = timecode.split(" / ").next().unwrap_or_default().to_owned();
+            let narrow = avail.x < 640.0;
+            ui.monospace(if narrow { &short } else { &timecode })
+                .on_hover_text(&timecode);
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let active = clip_at(&self.clips, self.current_time, self.selected_clip_id);
-                for (extend, label, tip) in [
+                if Self::auto_cut_in_bar(ui.ctx()) {
+                    self.auto_cut_controls(ui);
+                    ui.separator();
+                }
+                let length = self.cut_length;
+                for (delta, tip) in [
                     (
-                        true,
-                        "+0.5s",
+                        length,
                         "Start a clip here or extend the current clip. Hold to repeat.",
                     ),
                     (
-                        false,
-                        "−0.5s",
+                        -length,
                         "Trim the current clip from its end. Minimum length is 0.2s.",
                     ),
                 ] {
-                    let response = icons::half_second_button(
+                    let extend = delta > 0.0;
+                    let sign = if extend { "+" } else { "−" };
+                    let response = icons::scissor_button(
                         ui,
                         has_video && (extend || active.is_some()),
                         extend,
-                        label,
+                        icons::Badge::Length,
+                        &format!("{sign}{length}s"),
                     )
                     .on_hover_text(tip);
                     let now = Instant::now();
-                    let held = self.held_adjustment.filter(|(dir, _)| *dir == extend);
+                    let held = self.held_adjustment.filter(|(d, _)| *d == delta);
                     if response.is_pointer_button_down_on() {
                         if held.is_none_or(|(_, next)| now >= next) {
-                            self.adjust_half_second(extend);
+                            self.adjust_clip_end(delta);
                             ui.ctx().request_repaint();
                             let delay = if held.is_some() { 180 } else { 450 };
                             self.held_adjustment =
-                                Some((extend, now + Duration::from_millis(delay)));
+                                Some((delta, now + Duration::from_millis(delay)));
                         }
                         ui.ctx().request_repaint_after(Duration::from_millis(40));
                     } else if held.is_some() {
                         self.held_adjustment = None;
                     } else if response.clicked() {
-                        self.adjust_half_second(extend);
+                        self.adjust_clip_end(delta);
                         ui.ctx().request_repaint();
                     }
+                }
+                match icons::stepper(ui, "cut length") {
+                    0 => {}
+                    dir => self.cut_length = step_length(length, dir > 0).min(MAX_CUT_LENGTH),
+                }
+                if let Some(typed) = settings::edit_box(ui, "cut_length", length.to_string(), 34.0)
+                    .and_then(|text| parse_time_input(&text))
+                {
+                    self.cut_length =
+                        (typed.clamp(MIN_CLIP, MAX_CUT_LENGTH) * 1000.0).round() / 1000.0;
                 }
                 ui.separator();
 
@@ -1134,6 +1256,7 @@ impl eframe::App for StitcherApp {
     }
 }
 
+const MAX_CUT_LENGTH: f64 = 600.0;
 const PRIMARY_FILL: Color32 = Color32::from_rgb(29, 99, 195);
 
 fn primary_button(label: impl Into<String>) -> egui::Button<'static> {
@@ -1363,19 +1486,215 @@ mod tests {
         let mut app = app(&egui::Context::default());
         app.playing = true;
         app.current_time = 1.23;
-        app.adjust_half_second(true);
+        app.adjust_clip_end(0.5);
         assert!(!app.playing);
         assert_eq!(app.current_time, 1.73);
-        app.adjust_half_second(true);
+        app.adjust_clip_end(0.5);
         assert_eq!(app.clips.len(), 1);
         assert_eq!(app.current_time, 2.23);
         // Being nearby, outside the previous clip, should create a new one.
         app.current_time = 2.4;
-        app.adjust_half_second(true);
+        app.adjust_clip_end(0.5);
         assert_eq!(app.clips.len(), 2);
-        app.adjust_half_second(false);
+        app.adjust_clip_end(-0.5);
         assert!((app.clips[1].duration() - MIN_CLIP).abs() < 1e-6);
         assert_eq!(app.current_time, app.clips[1].end);
+    }
+
+    #[test]
+    fn length_steps_by_half_seconds() {
+        for (from, up, to) in [
+            (0.5, true, 1.0),
+            (1.0, true, 1.5),
+            (1.3, true, 1.5),
+            (1.3, false, 1.0),
+            (1.0, false, 0.5),
+            (0.5, false, 0.5),
+            (0.2, false, 0.2),
+            (0.2, true, 0.5),
+        ] {
+            assert!((step_length(from, up) - to).abs() < 1e-9, "{from} {up}");
+        }
+    }
+
+    #[test]
+    fn cut_bar_fits_and_drives_every_cut_button() {
+        for width in [960.0, 1289.0, 1290.0, 1360.0] {
+            let ctx = egui::Context::default();
+            let mut app = app(&ctx);
+            // The longest labels: an hour-long video and a typed length.
+            app.meta.as_mut().unwrap().duration = 7200.0;
+            app.current_time = 3700.0;
+            app.cut_length = 12.5;
+            let render = |app: &mut StitcherApp, events| {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 640.0))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        app.render_sidebar(ui);
+                        egui::CentralPanel::default().show(ui, |ui| app.render_stage(ui));
+                    },
+                );
+                out.textures_delta.clear();
+                out
+            };
+            let find = |out: &egui::FullOutput, label: &str| {
+                out.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text().starts_with(label) => {
+                        Some(t.galley.rect.translate(t.pos.to_vec2()))
+                    }
+                    _ => None,
+                })
+            };
+            let click = |app: &mut StitcherApp, pos| {
+                render(app, vec![egui::Event::PointerMoved(pos)]);
+                for pressed in [true, false] {
+                    render(
+                        app,
+                        vec![egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        }],
+                    );
+                }
+                render(app, vec![]);
+                render(app, vec![])
+            };
+            render(&mut app, vec![]);
+            let out = render(&mut app, vec![]);
+            let time = find(&out, "1:01:40.0").expect("time is always shown");
+            let auto = find(&out, "Auto cut").expect("Auto cut is always shown");
+            let sections = find(&out, "sections").unwrap();
+            let sidebar = width - 368.0;
+            // Two scissors, a separator, the box and arrows sit left of the trim button.
+            let trim = find(&out, "−12.5s").unwrap();
+            assert!(
+                trim.left() - 190.0 > time.right(),
+                "{width}: overlaps the time"
+            );
+            assert!(auto.right() < sections.left());
+            if width >= 1290.0 {
+                let cut = find(&out, "+12.5s").unwrap();
+                assert!(trim.right() < cut.left() && cut.right() < auto.left());
+                assert!(sections.right() <= sidebar + 0.5);
+            } else {
+                assert!(auto.left() > sidebar && sections.right() < width);
+            }
+            let out = click(&mut app, auto.center());
+            assert_eq!(app.clips.len(), 9);
+            assert!((app.clips[8].duration() - 12.5).abs() < 1e-9);
+            // With clips present the same button asks first.
+            let auto = find(&out, "Auto cut").unwrap().center();
+            let menu = click(&mut app, auto);
+            assert_eq!(app.clips.len(), 9);
+            let add = find(&menu, "Keep 9 and add 9").unwrap().center();
+            click(&mut app, add);
+            assert_eq!(app.clips.len(), 18);
+            let menu = click(&mut app, auto);
+            let replace = find(&menu, "Replace all 18 with 9").unwrap().center();
+            click(&mut app, replace);
+            assert_eq!(app.clips.len(), 9);
+        }
+    }
+
+    #[test]
+    fn longer_cuts_start_and_extend_clips() {
+        let mut app = app(&egui::Context::default());
+        app.current_time = 3.0;
+        app.adjust_clip_end(1.0);
+        app.adjust_clip_end(2.0);
+        assert_eq!(app.clips.len(), 1);
+        assert_eq!((app.clips[0].start, app.clips[0].end), (3.0, 6.0));
+    }
+
+    #[test]
+    fn auto_cut_spreads_equal_clips_and_can_replace_or_add() {
+        let mut app = app(&egui::Context::default());
+        app.add_clip(1.0, 2.0);
+        (app.auto_count, app.cut_length) = (4, 1.0);
+        app.auto_cut(true);
+        // 12.04s in four shares of 3.01s, with a clip in the middle of each.
+        let starts: Vec<_> = app.clips.iter().map(|c| c.start).collect();
+        for (start, expected) in starts.iter().zip([1.005, 4.015, 7.025, 10.035]) {
+            assert!((start - expected).abs() < 0.0011, "{start}");
+        }
+        assert!(app.clips.iter().all(|c| (c.duration() - 1.0).abs() < 1e-9));
+        assert_eq!(app.edit_buffers.len(), 4);
+        assert_eq!(app.selected_clip_id, Some(app.clips[0].id));
+        app.auto_cut(false);
+        assert_eq!(app.clips.len(), 8);
+        // Too much to fit leaves the current clips alone.
+        app.auto_count = 13;
+        app.auto_cut(true);
+        assert_eq!(app.clips.len(), 8);
+        assert_eq!(
+            app.toast.as_ref().unwrap().0,
+            "Only 12 clips of 1.0s fit in this video."
+        );
+        // The whole video as a single clip is allowed.
+        let all = uniform_ranges(12.04, 12.04, 1).unwrap();
+        assert_eq!(all, [(0.0, 12.04)]);
+    }
+
+    #[test]
+    fn grid_is_typed_into_edit_boxes() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        app.add_clip(0.0, 1.0);
+        app.settings.sheet = Some(Sheet { cols: 2, rows: 2 });
+        app.open_export_popup();
+        let render = |app: &mut StitcherApp, events| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 640.0))),
+                    events,
+                    ..Default::default()
+                },
+                |_| app.render_export_modal(&ctx),
+            );
+            out.textures_delta.clear();
+            out
+        };
+        render(&mut app, vec![]);
+        let out = render(&mut app, vec![]);
+        let label = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "cols" => Some(t.pos),
+                _ => None,
+            })
+            .expect("cols label");
+        let click = |app: &mut StitcherApp, pos| {
+            render(app, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                render(
+                    app,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    }],
+                );
+            }
+            render(app, vec![]);
+        };
+        let cols = |app: &StitcherApp| app.settings.sheet.unwrap().cols;
+        click(&mut app, label + Vec2::new(-20.0, 6.0));
+        // Clicking selects the old number, so typing replaces it.
+        render(&mut app, vec![egui::Event::Text("5".into())]);
+        assert_eq!(cols(&app), 5);
+        render(&mut app, vec![egui::Event::Text("0".into())]);
+        assert_eq!(cols(&app), Sheet::MAX_SIDE);
+        render(&mut app, vec![egui::Event::Text("x".into())]);
+        assert_eq!(cols(&app), Sheet::MAX_SIDE);
+        assert_eq!(app.settings.sheet.unwrap().rows, 2);
     }
 
     #[test]
@@ -1386,14 +1705,14 @@ mod tests {
         app.current_time = 4.5;
         app.mode = PreviewMode::Gif;
         app.playing = true;
-        app.adjust_half_second(true);
+        app.adjust_clip_end(0.5);
         assert_eq!(app.mode, PreviewMode::Source);
         assert!(!app.playing);
         assert_eq!(app.clips.len(), 2);
         assert_eq!(app.current_time, 6.5);
         assert_eq!(app.clips[0].end, 8.0);
         assert_eq!(app.clips[1].end, 6.5);
-        app.adjust_half_second(false);
+        app.adjust_clip_end(-0.5);
         assert_eq!(app.current_time, 6.0);
     }
 
@@ -1401,8 +1720,8 @@ mod tests {
     fn exact_end_and_rate_limits() {
         let mut app = app(&egui::Context::default());
         app.current_time = 11.7;
-        app.adjust_half_second(true);
-        app.adjust_half_second(true);
+        app.adjust_clip_end(0.5);
+        app.adjust_clip_end(0.5);
         assert_eq!(app.current_time, 12.04);
         assert_eq!(app.clips.len(), 1);
         app.settings.fps = 1;

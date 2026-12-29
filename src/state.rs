@@ -370,21 +370,57 @@ pub fn clip_at(clips: &[Clip], t: f64, selected: Option<u64>) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
-pub fn half_second_range(
+pub const MAX_AUTO_CLIPS: u32 = 100;
+
+/// Equal clips spread evenly over the video, each centered in its own share.
+/// This keeps them clear of the very first and last frames.
+pub fn uniform_ranges(duration: f64, length: f64, count: u32) -> Result<Vec<(f64, f64)>, String> {
+    if count == 0 || length < MIN_CLIP - 1e-6 {
+        return Err(format!("Use at least 1 clip of {MIN_CLIP}s."));
+    }
+    let share = duration / count as f64;
+    if length > share + 1e-9 {
+        let fit = (duration / length + 1e-9).floor() as u64;
+        return Err(format!(
+            "Only {fit} clips of {} fit in this video.",
+            edit_time(length)
+        ));
+    }
+    Ok((0..count)
+        .map(|i| {
+            let start = (i as f64 + 0.5) * share - length / 2.0;
+            // Whole milliseconds match what the clip's edit boxes show.
+            let start = ((start * 1000.0).round() / 1000.0).clamp(0.0, duration - length);
+            (start, start + length)
+        })
+        .collect())
+}
+
+/// The next half second up or down. A smaller typed value stays put going down.
+pub fn step_length(length: f64, up: bool) -> f64 {
+    if up {
+        ((length + 1e-6) / 0.5).floor() * 0.5 + 0.5
+    } else {
+        (((length - 1e-6) / 0.5).ceil() * 0.5 - 0.5).max(length.min(0.5))
+    }
+}
+
+/// Move the end of a clip by `delta` seconds, or start a new one at the playhead.
+pub fn adjusted_range(
     clip: Option<&Clip>,
     playhead: f64,
     duration: f64,
-    extend: bool,
+    delta: f64,
 ) -> Result<(f64, f64), &'static str> {
     let start = clip.map_or(playhead, |c| c.start);
     let end = clip.map_or(playhead, |c| c.end);
-    let next = if extend {
-        (end + 0.5).min(duration)
+    let next = if delta > 0.0 {
+        (end + delta).min(duration)
     } else {
         if clip.is_none() {
             return Err("Move the playhead into a clip to shorten it");
         }
-        (end - 0.5).max(start + MIN_CLIP).min(end)
+        (end + delta).max(start + MIN_CLIP).min(end)
     };
     if next - start < MIN_CLIP - 1e-6 {
         return Err("Less than 0.2s of video left");

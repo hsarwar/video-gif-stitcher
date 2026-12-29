@@ -8,6 +8,7 @@ pub(super) enum Icon {
     Next,
     Grip,
     Trash,
+    Jump,
     Sun,
     Moon,
     Restart,
@@ -46,37 +47,96 @@ fn scissors(painter: &egui::Painter, center: Pos2, stroke: Stroke) {
     }
 }
 
-pub(super) fn half_second_button(
+/// Small mark at the top right of the scissors.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Badge {
+    /// Cuts the length typed beside it.
+    Length,
+    /// Cuts the whole video by itself.
+    Auto,
+}
+
+pub(super) fn scissor_button(
     ui: &mut egui::Ui,
     enabled: bool,
-    extend: bool,
+    primary: bool,
+    badge: Badge,
     label: &str,
 ) -> egui::Response {
     ui.add_enabled(enabled, |ui: &mut egui::Ui| {
         let id = egui::IdSalt::new("scissors");
-        let icon = egui::Atom::custom(id, Vec2::splat(17.0));
-        let button = if extend {
-            egui::Button::new((
-                icon,
-                egui::RichText::new(label)
-                    .strong()
-                    .color(egui::Color32::WHITE),
-            ))
-            .fill(super::PRIMARY_FILL)
-        } else {
-            egui::Button::new((icon, label))
-        };
+        let mut text = egui::RichText::new(label);
+        if primary {
+            text = text.strong().color(egui::Color32::WHITE);
+        }
+        let mut button = egui::Button::new((egui::Atom::custom(id, Vec2::new(23.0, 18.0)), text));
+        if primary {
+            button = button.fill(super::PRIMARY_FILL);
+        }
         let result = button.min_size(Vec2::new(0.0, 30.0)).gap(5.0).atom_ui(ui);
         if let Some(rect) = result.rect(id) {
-            let color = if extend {
+            let color = if primary {
                 egui::Color32::WHITE
             } else {
                 ui.style().interact(&result.response).fg_stroke.color
             };
-            scissors(ui.painter(), rect.center(), Stroke::new(1.6, color));
+            let pen = ui.painter();
+            let p = |x, y| rect.center() + Vec2::new(x, y);
+            scissors(pen, p(-4.0, 1.0), Stroke::new(1.6, color));
+            match badge {
+                Badge::Length => {
+                    pen.text(
+                        p(7.5, -5.5),
+                        egui::Align2::CENTER_CENTER,
+                        "n",
+                        egui::FontId::monospace(12.0),
+                        color,
+                    );
+                }
+                Badge::Auto => {
+                    // A bolt is not convex, so draw its two halves.
+                    for half in [
+                        [p(9.5, -10.0), p(3.8, -3.6), p(7.6, -3.6)],
+                        [p(7.0, -5.6), p(11.2, -5.6), p(5.6, 1.4)],
+                    ] {
+                        pen.add(egui::Shape::convex_polygon(
+                            half.to_vec(),
+                            color,
+                            Stroke::NONE,
+                        ));
+                    }
+                }
+            }
         }
         result.response
     })
+}
+
+/// Stacked up and down arrows. Returns 1 for up and -1 for down.
+pub(super) fn stepper(ui: &mut egui::Ui, what: &str) -> i32 {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(18.0, 28.0), Sense::hover());
+    let (top, bottom) = rect.split_top_bottom_at_y(rect.center().y);
+    let mut step = 0;
+    for (half, dir, name) in [(top, 1, "Increase"), (bottom, -1, "Decrease")] {
+        let tip = format!("{name} {what}");
+        let response = ui.interact(half, ui.scope_id().with(&tip), Sense::click());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &tip));
+        let look = ui.style().interact(&response);
+        ui.painter()
+            .rect_filled(half.shrink(0.5), 3.0, look.weak_bg_fill);
+        let up = -dir as f32;
+        let p = |x, y| half.center() + Vec2::new(x, y * up);
+        ui.painter().add(egui::Shape::convex_polygon(
+            vec![p(-4.0, -2.2), p(4.0, -2.2), p(0.0, 2.6)],
+            look.fg_stroke.color,
+            Stroke::NONE,
+        ));
+        if response.clicked() {
+            step = dir;
+        }
+        response.on_hover_text(tip);
+    }
+    step
 }
 
 fn paint_button(
@@ -171,6 +231,15 @@ fn paint_button(
             for x in [-1.5, 1.5] {
                 line(p(x, -1.5), p(x, 3.5));
             }
+        }
+        // An arrow running back to the clip's start edge.
+        Icon::Jump => {
+            line(p(-6.5, -6.0), p(-6.5, 6.0));
+            line(p(-3.0, 0.0), p(6.5, 0.0));
+            pen.add(egui::Shape::line(
+                vec![p(1.2, -4.2), p(-3.0, 0.0), p(1.2, 4.2)],
+                stroke,
+            ));
         }
         Icon::Sun => {
             pen.circle_stroke(center, 3.3, stroke);

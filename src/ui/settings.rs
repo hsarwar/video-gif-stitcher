@@ -62,6 +62,44 @@ fn target_size(ui: &mut Ui, s: &mut ExportSettings, custom: &mut bool) {
     }
 }
 
+/// A plain text box for a number. Clicking selects the old value, so typing
+/// replaces it. Returns the text whenever it changes; it reverts to `shown`
+/// once the box loses focus.
+pub(super) fn edit_box(ui: &mut Ui, salt: &str, shown: String, width: f32) -> Option<String> {
+    let id = ui.make_persistent_id(salt);
+    let mut text = if ui.memory(|m| m.has_focus(id)) {
+        ui.data(|d| d.get_temp(id)).unwrap_or(shown)
+    } else {
+        shown
+    };
+    let mut out = egui::TextEdit::singleline(&mut text)
+        .id(id)
+        .desired_width(width)
+        .align(egui::Align2::CENTER_CENTER)
+        .show(ui);
+    let response = &out.response.response;
+    let changed = response.changed();
+    if response.gained_focus() {
+        let all = egui::text::CCursorRange::select_all_str(&text);
+        out.state.cursor.set_char_range(Some(all));
+        out.state.store(ui.ctx(), id);
+    }
+    if response.has_focus() {
+        ui.data_mut(|d| d.insert_temp(id, text.clone()));
+    } else {
+        ui.data_mut(|d| d.remove::<String>(id));
+    }
+    changed.then_some(text)
+}
+
+pub(super) fn count_box(ui: &mut Ui, salt: &str, value: &mut u32, max: u32) {
+    if let Some(n) =
+        edit_box(ui, salt, value.to_string(), 24.0).and_then(|text| text.trim().parse::<u32>().ok())
+    {
+        *value = n.clamp(1, max);
+    }
+}
+
 fn layout_control(ui: &mut Ui, s: &mut ExportSettings, clips: usize) {
     ui.label("Layout");
     if ui
@@ -80,14 +118,11 @@ fn layout_control(ui: &mut Ui, s: &mut ExportSettings, clips: usize) {
         s.sheet = Some(Sheet::for_clips(clips));
     }
     if let Some(sheet) = &mut s.sheet {
-        let side = |value| {
-            egui::DragValue::new(value)
-                .range(1..=Sheet::MAX_SIDE)
-                .speed(0.05)
-        };
-        ui.add(side(&mut sheet.cols).suffix(" cols"));
-        ui.label("×");
-        ui.add(side(&mut sheet.rows).suffix(" rows"));
+        ui.spacing_mut().item_spacing.x = 5.0;
+        count_box(ui, "sheet_cols", &mut sheet.cols, Sheet::MAX_SIDE);
+        ui.label("cols");
+        count_box(ui, "sheet_rows", &mut sheet.rows, Sheet::MAX_SIDE);
+        ui.label("rows");
     }
 }
 
